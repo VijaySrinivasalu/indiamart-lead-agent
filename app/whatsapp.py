@@ -54,10 +54,11 @@ def send_whatsapp_message(
             """
             INSERT INTO messages (lead_id, direction, channel, message_kind, body, idempotency_key, status, error_code, created_at)
             VALUES (?, 'outbound', 'whatsapp', ?, ?, ?, 'SKIPPED_NO_PHONE', 'NO_PHONE', ?)
+            RETURNING id
             """,
             (lead_id, message_kind, body, idempotency_key, now),
         )
-        return {"sent_now": False, "status": "SKIPPED_NO_PHONE", "message_id": int(cur.lastrowid)}
+        return {"sent_now": False, "status": "SKIPPED_NO_PHONE", "message_id": int(cur.fetchone()["id"])}
 
     # Dry-run mode when Meta credentials are not configured (₹0 local simulation)
     if not settings.meta_wa_token or not settings.meta_phone_number_id:
@@ -65,10 +66,11 @@ def send_whatsapp_message(
             """
             INSERT INTO messages (lead_id, direction, channel, message_kind, body, idempotency_key, status, created_at)
             VALUES (?, 'outbound', 'whatsapp', ?, ?, ?, 'SIMULATED_SENT', ?)
+            RETURNING id
             """,
             (lead_id, message_kind, body, idempotency_key, now),
         )
-        return {"sent_now": True, "status": "SIMULATED_SENT", "message_id": int(cur.lastrowid)}
+        return {"sent_now": True, "status": "SIMULATED_SENT", "message_id": int(cur.fetchone()["id"])}
 
     url = f"https://graph.facebook.com/v21.0/{settings.meta_phone_number_id}/messages"
     headers = {
@@ -126,6 +128,7 @@ def send_whatsapp_message(
         """
         INSERT INTO messages (lead_id, direction, channel, message_kind, body, idempotency_key, external_message_id, status, error_code, created_at)
         VALUES (?, 'outbound', 'whatsapp', ?, ?, ?, ?, ?, ?, ?)
+        RETURNING id
         """,
         (lead_id, message_kind, body, idempotency_key, external_msg_id or None, status, error_code or None, now),
     )
@@ -133,7 +136,7 @@ def send_whatsapp_message(
         "sent_now": status == "SENT",
         "status": status,
         "error_code": error_code,
-        "message_id": int(cur.lastrowid),
+        "message_id": int(cur.fetchone()["id"]),
     }
 
 

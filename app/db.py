@@ -5,13 +5,17 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 
 from app.config import DEFAULT_PRODUCTS
 
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def is_postgres_target(db_target: str) -> bool:
+    return db_target.startswith(("postgres://", "postgresql://"))
 
 
 SCHEMA_SQL = """
@@ -160,17 +164,83 @@ CREATE TABLE IF NOT EXISTS sender_sessions (
 """
 
 
-def get_connection(db_path: str) -> sqlite3.Connection:
-    if db_path != ":memory:":
-        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db_path, check_same_thread=False)
+def _translate_sql_for_pg(sql: str) -> str:
+    return sql.replace("?", "%s")
+
+
+class _PgCompatRow(dict):
+    """Supports both key lookup row['col'] and positional index row[0]."""
+
+    def __init__(self, mapping: dict[str, Any]):
+        super().__init__(mapping)
+        self._values = list(mapping.values())
+
+    def __getitem__(self, key: Any) -> Any:
+        if isinstance(key, int):
+            return self._values[key]
+        return super().__getitem__(key)
+
+
+class _PgCompatCursor:
+    def __init__(self, raw_cur: Any):
+        self._cur = raw_cur
+
+    @property
+    def rowcount(self) -> int:
+        return int(self._cur.rowcount)
+
+    def fetchone(self) -> _PgCompatRow | None:
+        row = self._cur.fetchone()
+        return _PgCompatRow(row) if row is not None else None
+
+    def fetchall(self) -> list[_PgCompatRow]:
+        return [_PgCompatRow(r) for r in self._cur.fetchall()]
+
+
+class _PgCompatConn:
+    def __init__(self, raw_conn: Any):
+        self._conn = raw_conn
+
+    def execute(self, sql: str, params: tuple[Any, ...] | list[Any] = ()) -> _PgCompatCursor:
+        cur = self._conn.execute(_translate_sql_for_pg(sql), params)
+        return _PgCompatCursor(cur)
+
+    def executescript(self, script: str) -> None:
+        for stmt in script.split(";"):
+            s = stmt.strip()
+            if not s or s.upper().startswith("PRAGMA"):
+                continue
+            pg_stmt = s.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY").replace("REAL", "DOUBLE PRECISION")
+            self._conn.execute(pg_stmt)
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def rollback(self) -> None:
+        self._conn.rollback()
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+def get_connection(db_target: str) -> Any:
+    if is_postgres_target(db_target):
+        import psycopg
+        from psycopg.rows import dict_row
+
+        raw = psycopg.connect(db_target, row_factory=dict_row)
+        return _PgCompatConn(raw)
+
+    if db_target != ":memory:":
+        Path(db_target).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_target, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
 
 
 @contextmanager
-def db_session(db_path: str) -> Iterator[sqlite3.Connection]:
-    conn = get_connection(db_path)
+def db_session(db_target: str) -> Iterator[Any]:
+    conn = get_connection(db_target)
     try:
         yield conn
         conn.commit()
@@ -181,23 +251,25 @@ def db_session(db_path: str) -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
-def init_db(db_path: str, starting_credits: int = 100) -> None:
-    with db_session(db_path) as conn:
+def init_db(db_target: str, starting_credits: int = 100) -> None:
+    with db_session(db_target) as conn:
         conn.executescript(SCHEMA_SQL)
-        existing_cols = {r["name"] for r in conn.execute("PRAGMA table_info(leads)").fetchall()}
-        if "deal_value" not in existing_cols:
-            conn.execute("ALTER TABLE leads ADD COLUMN deal_value REAL")
-        if "loss_reason" not in existing_cols:
-            conn.execute("ALTER TABLE leads ADD COLUMN loss_reason TEXT")
-        msg_cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
-        if "external_message_id" not in msg_cols:
-            conn.execute("ALTER TABLE messages ADD COLUMN external_message_id TEXT")
+        if not is_postgres_target(db_target):
+            existing_cols = {r["name"] for r in conn.execute("PRAGMA table_info(leads)").fetchall()}
+            if "deal_value" not in existing_cols:
+                conn.execute("ALTER TABLE leads ADD COLUMN deal_value REAL")
+            if "loss_reason" not in existing_cols:
+                conn.execute("ALTER TABLE leads ADD COLUMN loss_reason TEXT")
+            msg_cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+            if "external_message_id" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN external_message_id TEXT")
         for p in DEFAULT_PRODUCTS:
             conn.execute(
                 """
-                INSERT OR IGNORE INTO products
+                INSERT INTO products
                 (sku, name, synonyms_json, moq_qty, unit, min_price, list_price, max_discount_pct, gst_rate, active)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                ON CONFLICT(sku) DO NOTHING
                 """,
                 (
                     p["sku"],
@@ -213,9 +285,10 @@ def init_db(db_path: str, starting_credits: int = 100) -> None:
             )
         conn.execute(
             """
-            INSERT OR IGNORE INTO credit_ledger
+            INSERT INTO credit_ledger
             (lead_id, action, credits_delta, balance_after, idempotency_key, created_at)
             VALUES (NULL, 'SEED', ?, ?, 'seed_initial_credits', ?)
+            ON CONFLICT(idempotency_key) DO NOTHING
             """,
             (starting_credits, starting_credits, utc_now_iso()),
         )

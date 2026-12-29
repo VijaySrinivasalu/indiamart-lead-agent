@@ -171,8 +171,9 @@ def handle_buyer_message(
 
     conn.execute(
         """
-        INSERT OR IGNORE INTO messages (lead_id, direction, channel, message_kind, body, idempotency_key, status, created_at)
+        INSERT INTO messages (lead_id, direction, channel, message_kind, body, idempotency_key, status, created_at)
         VALUES (?, 'inbound', 'whatsapp', 'freeform', ?, ?, 'RECEIVED', ?)
+        ON CONFLICT(idempotency_key) DO NOTHING
         """,
         (lead_id, text, f"in_{inbound_msg_id}", now),
     )

@@ -24,6 +24,7 @@ _load_dotenv(BASE_DIR / ".env")
 @dataclass(frozen=True)
 class Settings:
     db_path: str = os.getenv("INDIAMART_DB_PATH", str(BASE_DIR / "data" / "indiamart_poc.db"))
+    database_url: str = os.getenv("DATABASE_URL", "")
     daily_credit_cap: int = int(os.getenv("DAILY_CREDIT_CAP", "10"))
     credit_starting_balance: int = int(os.getenv("CREDIT_STARTING_BALANCE", "100"))
     llm_base_url: str = os.getenv("LLM_BASE_URL", "")

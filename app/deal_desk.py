@@ -46,6 +46,7 @@ def calculate_and_store_quote(
             lead_id, sku, qty, unit_price, taxable_amount, gst_rate, gst_amount,
             total_amount, discount_pct, status, approved_by, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        RETURNING id
         """,
         (
             lead_id,
@@ -62,7 +63,7 @@ def calculate_and_store_quote(
             now,
         ),
     )
-    quote_id = int(cur.lastrowid)
+    quote_id = int(cur.fetchone()["id"])
 
     conn.execute(
         """

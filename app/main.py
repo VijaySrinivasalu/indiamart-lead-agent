@@ -131,6 +131,7 @@ def ingest_normalized_lead(
             city, state, pincode, product_name, message, parsed_qty,
             status, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SEEN', ?, ?)
+        RETURNING id
         """,
         (
             lead.unique_query_id,
@@ -151,7 +152,7 @@ def ingest_normalized_lead(
             now,
         ),
     )
-    lead_id = int(cur.lastrowid)
+    lead_id = int(cur.fetchone()["id"])
 
     conn.execute(
         """
@@ -385,15 +386,16 @@ def _handle_inbound_whatsapp(
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or get_settings()
+    db_target = cfg.database_url or cfg.db_path
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        init_db(cfg.db_path, cfg.credit_starting_balance)
+        init_db(db_target, cfg.credit_starting_balance)
 
         async def _followup_worker() -> None:
             while True:
                 try:
-                    with db_session(cfg.db_path) as conn:
+                    with db_session(db_target) as conn:
                         poll_imap_inbox(conn, cfg, ingest_normalized_lead)
                         process_due_followups(conn, cfg)
                 except Exception:
@@ -506,7 +508,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/healthz")
     def healthz() -> dict[str, Any]:
-        with db_session(cfg.db_path) as conn:
+        with db_session(db_target) as conn:
             bal = get_credit_balance(conn)
         return {"status": "ok", "credit_balance": bal}
 
@@ -522,23 +524,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        with db_session(cfg.db_path) as conn:
+        with db_session(db_target) as conn:
             return ingest_normalized_lead(conn, cfg, lead, payload)
 
     @app.post("/indiamart/email-alert")
     def indiamart_email_alert(body: EmailAlertPayload) -> dict[str, Any]:
         lead = parse_email_alert(body.subject, body.body, received_at=body.received_at)
-        with db_session(cfg.db_path) as conn:
+        with db_session(db_target) as conn:
             return ingest_normalized_lead(conn, cfg, lead, body.model_dump())
 
     @app.post("/indiamart/poll-emails", dependencies=[Depends(require_dashboard_auth)])
     def indiamart_poll_emails() -> dict[str, Any]:
-        with db_session(cfg.db_path) as conn:
+        with db_session(db_target) as conn:
             return poll_imap_inbox(conn, cfg, ingest_normalized_lead)
 
     @app.post("/leads/{lead_id}/consume", dependencies=[Depends(require_dashboard_auth)])
     def consume_lead(lead_id: int) -> dict[str, Any]:
-        with db_session(cfg.db_path) as conn:
+        with db_session(db_target) as conn:
             row = conn.execute("SELECT * FROM leads WHERE id = ?", (lead_id,)).fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="Lead not found")
@@ -560,7 +562,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/leads/{lead_id}/skip", dependencies=[Depends(require_dashboard_auth)])
     def skip_lead(lead_id: int) -> dict[str, Any]:
-        with db_session(cfg.db_path) as conn:
+        with db_session(db_target) as conn:
             row = conn.execute("SELECT id FROM leads WHERE id = ?", (lead_id,)).fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="Lead not found")
@@ -576,7 +578,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         phone = normalize_phone(body.sender_mobile)
         if not phone:
             raise HTTPException(status_code=400, detail="Valid sender_mobile is required")
-        with db_session(cfg.db_path) as conn:
+        with db_session(db_target) as conn:
             row = conn.execute("SELECT * FROM leads WHERE id = ?", (lead_id,)).fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="Lead not found")
@@ -594,7 +596,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/indiamart/portal-batch", dependencies=[Depends(require_dashboard_auth)])
     def indiamart_portal_batch(body: PortalBatchRequest) -> dict[str, Any]:
         results: list[dict[str, Any]] = []
-        with db_session(cfg.db_path) as conn:
+        with db_session(db_target) as conn:
             for item in body.leads:
                 try:
                     lead = normalize_indiamart_payload(item, source_mode="portal_copilot")
@@ -606,7 +608,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/quotes/{quote_id}/decide", dependencies=[Depends(require_dashboard_auth)])
     def decide_quote_endpoint(quote_id: int, body: QuoteDecisionRequest) -> dict[str, Any]:
-        with db_session(cfg.db_path) as conn:
+        with db_session(db_target) as conn:
             try:
                 return decide_quote(
                     conn, cfg, quote_id=quote_id, approve=body.approve, actor="dashboard"
@@ -619,7 +621,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         target_status = body.status.strip().upper()
         if target_status not in {"WON", "LOST", "CANCELLED"}:
             raise HTTPException(status_code=400, detail="status must be WON, LOST, or CANCELLED")
-        with db_session(cfg.db_path) as conn:
+        with db_session(db_target) as conn:
             row = conn.execute("SELECT id FROM leads WHERE id = ?", (lead_id,)).fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="Lead not found")
@@ -648,7 +650,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/products", dependencies=[Depends(require_dashboard_auth)])
     def upsert_product(body: ProductUpsertRequest) -> dict[str, Any]:
-        with db_session(cfg.db_path) as conn:
+        with db_session(db_target) as conn:
             conn.execute(
                 """
                 INSERT INTO products (sku, name, synonyms_json, moq_qty, unit, min_price, list_price, max_discount_pct, gst_rate, active)
@@ -698,7 +700,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         verify_meta_signature(raw_body, request.headers.get("X-Hub-Signature-256", ""))
         payload = json.loads(raw_body.decode("utf-8"))
         results: list[dict[str, Any]] = []
-        with db_session(cfg.db_path) as conn:
+        with db_session(db_target) as conn:
             for entry in payload.get("entry", []):
                 for change in entry.get("changes", []):
                     val = change.get("value", {})
@@ -732,7 +734,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/whatsapp/simulate-inbound")
     def simulate_inbound_whatsapp(body: InboundWhatsAppSim) -> dict[str, Any]:
-        with db_session(cfg.db_path) as conn:
+        with db_session(db_target) as conn:
             return _handle_inbound_whatsapp(
                 conn,
                 cfg,
@@ -746,19 +748,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/followups/run")
     def run_followups(body: FollowupRunRequest | None = None) -> dict[str, Any]:
         as_of_dt = datetime.fromisoformat(body.as_of) if (body and body.as_of) else None
-        with db_session(cfg.db_path) as conn:
+        with db_session(db_target) as conn:
             res = process_due_followups(conn, cfg, as_of=as_of_dt)
         return {"count": len(res), "results": res}
 
     @app.get("/leads", dependencies=[Depends(require_dashboard_auth)])
     def list_leads(limit: int = 50) -> list[dict[str, Any]]:
-        with db_session(cfg.db_path) as conn:
+        with db_session(db_target) as conn:
             rows = conn.execute("SELECT * FROM leads ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
             return [dict(r) for r in rows]
 
     @app.get("/metrics", dependencies=[Depends(require_dashboard_auth)])
     def metrics() -> dict[str, Any]:
-        with db_session(cfg.db_path) as conn:
+        with db_session(db_target) as conn:
             counts = {
                 r["status"]: int(r["cnt"])
                 for r in conn.execute("SELECT status, COUNT(*) AS cnt FROM leads GROUP BY status").fetchall()
@@ -777,12 +779,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/dashboard", response_class=HTMLResponse, dependencies=[Depends(require_dashboard_auth)])
     def dashboard() -> HTMLResponse:
-        with db_session(cfg.db_path) as conn:
+        with db_session(db_target) as conn:
             return HTMLResponse(render_dashboard_html(conn, cfg))
 
     @app.get("/leads/{lead_id}/timeline", response_class=HTMLResponse, dependencies=[Depends(require_dashboard_auth)])
     def lead_timeline(lead_id: int) -> HTMLResponse:
-        with db_session(cfg.db_path) as conn:
+        with db_session(db_target) as conn:
             page = render_lead_timeline_html(conn, lead_id)
             if page is None:
                 raise HTTPException(status_code=404, detail="Lead not found")
