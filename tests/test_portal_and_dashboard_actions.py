@@ -87,3 +87,38 @@ def test_portal_batch_skip_unlock_and_dashboard_actions(tmp_path: Path) -> None:
         ).json()
         skip = client.post(f"/leads/{r2['lead_id']}/skip").json()
         assert skip["status"] == "SKIPPED"
+
+        # 5. Outcome WON sets deal_value, mutes AI, and updates Revenue Won on dashboard
+        won = client.post(
+            f"/leads/{lead1_id}/outcome",
+            json={"status": "WON", "deal_value": 125000},
+        ).json()
+        assert won["status"] == "WON"
+        dash2 = client.get("/dashboard")
+        assert "₹125,000" in dash2.text
+
+        # 6. Catalog & Keyword Editor adds a new SKU that immediately matches new leads
+        prod = client.post(
+            "/products",
+            json={
+                "sku": "YARN-20S-CARDED",
+                "name": "20s Carded Cotton Yarn",
+                "synonyms": ["20s carded", "20s yarn"],
+                "moq_qty": 100,
+                "min_price": 240,
+                "list_price": 260,
+            },
+        ).json()
+        assert prod["status"] == "saved"
+        r3 = client.post(
+            "/indiamart/webhook",
+            json={
+                "UNIQUE_QUERY_ID": "IM-NEW-SKU",
+                "QUERY_TYPE": "W",
+                "SENDER_STATE": "Tamil Nadu",
+                "QUERY_PRODUCT_NAME": "20s carded",
+                "QUERY_MESSAGE": "Need 200 kg 20s yarn",
+            },
+        ).json()
+        assert r3["matched_sku"] == "YARN-20S-CARDED"
+        assert r3["lead_status"] == "ELIGIBLE"

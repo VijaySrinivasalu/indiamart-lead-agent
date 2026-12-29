@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import html
+import json
 import sqlite3
 from datetime import datetime
 from statistics import median
@@ -53,8 +54,10 @@ def render_dashboard_html(conn: sqlite3.Connection, settings: Settings) -> str:
         """
     ).fetchall()
     errors = conn.execute("SELECT * FROM error_log ORDER BY id DESC LIMIT 15").fetchall()
+    products = conn.execute("SELECT * FROM products WHERE active = 1 ORDER BY sku ASC").fetchall()
 
     quotes_cnt = int(conn.execute("SELECT COUNT(*) FROM quotes").fetchone()[0])
+    won_rev = float(conn.execute("SELECT COALESCE(SUM(deal_value), 0) FROM leads WHERE status = 'WON'").fetchone()[0])
     rejected_cnt = int(conn.execute("SELECT COUNT(*) FROM leads WHERE status IN ('REJECTED', 'SKIPPED')").fetchone()[0])
     total_cnt = int(conn.execute("SELECT COUNT(*) FROM leads").fetchone()[0])
     bal = get_credit_balance(conn)
@@ -104,9 +107,14 @@ def render_dashboard_html(conn: sqlite3.Connection, settings: Settings) -> str:
         f"<td>{r['score']}</td>"
         f"<td><span class='badge'>{html.escape(str(r['status']))}</span></td>"
         f"<td>{'MUTED' if r['handoff_human'] else ('OPT-OUT' if r['opt_out'] else 'AI')} · <a href='/leads/{r['id']}/timeline' style='color:#38bdf8;'>Chat</a></td>"
+        f"<td class='actions'>"
+        f"<button class='btn btn-ok' onclick='markOutcome({r['id']}, \"WON\")'>Won</button>"
+        f"<button class='btn btn-no' onclick='markOutcome({r['id']}, \"LOST\")'>Lost</button>"
+        f"<button class='btn btn-no' onclick='markOutcome({r['id']}, \"CANCELLED\")'>Cancel</button>"
+        f"</td>"
         f"</tr>"
         for r in active_leads
-    ) or "<tr><td colspan='8'>No active conversations yet.</td></tr>"
+    ) or "<tr><td colspan='9'>No active conversations yet.</td></tr>"
 
     filtered_rows_html = "\n".join(
         f"<tr>"
@@ -131,6 +139,18 @@ def render_dashboard_html(conn: sqlite3.Connection, settings: Settings) -> str:
         f"</tr>"
         for f in followups
     ) or "<tr><td colspan='6'>No follow-ups scheduled yet.</td></tr>"
+
+    product_rows_html = "\n".join(
+        f"<tr>"
+        f"<td>{html.escape(str(p['sku']))}</td>"
+        f"<td>{html.escape(str(p['name']))}</td>"
+        f"<td>{html.escape(', '.join(json.loads(p['synonyms_json'])))}</td>"
+        f"<td>{p['moq_qty']:g} {html.escape(str(p['unit']))}</td>"
+        f"<td>₹{p['min_price']:g} – ₹{p['list_price']:g}</td>"
+        f"<td>{p['gst_rate']:g}%</td>"
+        f"</tr>"
+        for p in products
+    )
 
     error_rows_html = "\n".join(
         f"<tr><td>{html.escape(str(e['component']))}</td>"
@@ -170,11 +190,12 @@ def render_dashboard_html(conn: sqlite3.Connection, settings: Settings) -> str:
   <h1>IndiaMART Lead Conversion — Command Center</h1>
   <div class="sub">Zero-Cost PoC | Portal Copilot + Deterministic Lead Engine + WhatsApp SDR</div>
 
-  <div class="cards">
+  <div class="cards" style="grid-template-columns: repeat(5, minmax(150px, 1fr));">
     <div class="card"><div class="label">Median Speed-to-Lead</div><div class="val">{med_display}</div></div>
-    <div class="card"><div class="label">Bad Leads Filtered (Saved)</div><div class="val">{rejected_cnt} / {total_cnt}</div></div>
+    <div class="card"><div class="label">Bad Leads Filtered</div><div class="val">{rejected_cnt} / {total_cnt}</div></div>
     <div class="card"><div class="label">Quotes Generated</div><div class="val">{quotes_cnt}</div></div>
-    <div class="card"><div class="label">Credits (Left / Today Cap)</div><div class="val">{bal} ({spent_today}/{settings.daily_credit_cap})</div></div>
+    <div class="card"><div class="label">Revenue Won</div><div class="val">₹{won_rev:,.0f}</div></div>
+    <div class="card"><div class="label">Credits (Left / Cap)</div><div class="val">{bal} ({spent_today}/{settings.daily_credit_cap})</div></div>
   </div>
 
   <h2>Needs Your Action — Potential Leads (Approve or Skip)</h2>
@@ -191,7 +212,7 @@ def render_dashboard_html(conn: sqlite3.Connection, settings: Settings) -> str:
 
   <h2>Active AI Conversations &amp; Handoffs</h2>
   <table>
-    <thead><tr><th>ID</th><th>Query ID</th><th>Type</th><th>Product</th><th>Location</th><th>Score</th><th>Status</th><th>Mode</th></tr></thead>
+    <thead><tr><th>ID</th><th>Query ID</th><th>Type</th><th>Product</th><th>Location</th><th>Score</th><th>Status</th><th>Mode</th><th>Outcome</th></tr></thead>
     <tbody>{active_rows_html}</tbody>
   </table>
 
@@ -206,6 +227,21 @@ def render_dashboard_html(conn: sqlite3.Connection, settings: Settings) -> str:
     <thead><tr><th>ID</th><th>Query ID</th><th>Product</th><th>Location</th><th>Status</th><th>Reason</th></tr></thead>
     <tbody>{filtered_rows_html}</tbody>
   </table>
+
+  <h2>Catalog &amp; Keyword Rules</h2>
+  <table>
+    <thead><tr><th>SKU</th><th>Product Name</th><th>Keywords / Synonyms</th><th>MOQ</th><th>Price Band</th><th>GST</th></tr></thead>
+    <tbody>{product_rows_html}</tbody>
+  </table>
+  <form onsubmit="saveProduct(event)" style="background:#1e293b;padding:14px;border-radius:8px;border:1px solid #334155;display:flex;flex-wrap:wrap;gap:8px;margin-bottom:24px;">
+    <input id="p_sku" placeholder="SKU (e.g. YARN-20S)" required style="padding:6px 8px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#fff;" />
+    <input id="p_name" placeholder="Product Name" required style="padding:6px 8px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#fff;" />
+    <input id="p_syn" placeholder="Keywords (comma separated)" required style="padding:6px 8px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#fff;min-width:200px;" />
+    <input id="p_moq" type="number" placeholder="MOQ" value="100" required style="width:70px;padding:6px 8px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#fff;" />
+    <input id="p_min" type="number" placeholder="Min ₹" required style="width:80px;padding:6px 8px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#fff;" />
+    <input id="p_list" type="number" placeholder="List ₹" required style="width:80px;padding:6px 8px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#fff;" />
+    <button class="btn btn-ok" type="submit">Add / Update SKU</button>
+  </form>
 
   <h2>Error &amp; Compliance Log</h2>
   <table>
@@ -229,6 +265,40 @@ def render_dashboard_html(conn: sqlite3.Connection, settings: Settings) -> str:
         body: JSON.stringify({{ approve }})
       }});
       if (r.ok) location.reload(); else alert('Failed to update quote #' + id);
+    }}
+    async function markOutcome(id, status) {{
+      let deal_value = null, loss_reason = null;
+      if (status === 'WON') {{
+        const v = prompt('Enter order value (₹):', '150000');
+        if (v === null) return;
+        deal_value = parseFloat(v) || 0;
+      }} else if (status === 'LOST') {{
+        loss_reason = prompt('Reason lost (e.g. price, delivery):', 'price');
+        if (loss_reason === null) return;
+      }}
+      const r = await fetch(`/leads/${{id}}/outcome`, {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ status, deal_value, loss_reason }})
+      }});
+      if (r.ok) location.reload(); else alert('Failed to update lead #' + id);
+    }}
+    async function saveProduct(e) {{
+      e.preventDefault();
+      const body = {{
+        sku: document.getElementById('p_sku').value,
+        name: document.getElementById('p_name').value,
+        synonyms: document.getElementById('p_syn').value.split(','),
+        moq_qty: parseFloat(document.getElementById('p_moq').value),
+        min_price: parseFloat(document.getElementById('p_min').value),
+        list_price: parseFloat(document.getElementById('p_list').value)
+      }};
+      const r = await fetch('/products', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify(body)
+      }});
+      if (r.ok) location.reload(); else alert('Failed to save SKU');
     }}
   </script>
 </body>

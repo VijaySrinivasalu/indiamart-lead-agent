@@ -40,6 +40,8 @@ CREATE TABLE IF NOT EXISTS leads (
     eligibility_reason TEXT,
     handoff_human INTEGER NOT NULL DEFAULT 0,
     opt_out INTEGER NOT NULL DEFAULT 0,
+    deal_value REAL,
+    loss_reason TEXT,
     first_response_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -174,6 +176,11 @@ def db_session(db_path: str) -> Iterator[sqlite3.Connection]:
 def init_db(db_path: str, starting_credits: int = 100) -> None:
     with db_session(db_path) as conn:
         conn.executescript(SCHEMA_SQL)
+        existing_cols = {r["name"] for r in conn.execute("PRAGMA table_info(leads)").fetchall()}
+        if "deal_value" not in existing_cols:
+            conn.execute("ALTER TABLE leads ADD COLUMN deal_value REAL")
+        if "loss_reason" not in existing_cols:
+            conn.execute("ALTER TABLE leads ADD COLUMN loss_reason TEXT")
         for p in DEFAULT_PRODUCTS:
             conn.execute(
                 """

@@ -64,6 +64,24 @@ class QuoteDecisionRequest(BaseModel):
     approve: bool
 
 
+class LeadOutcomeRequest(BaseModel):
+    status: str  # WON | LOST | CANCELLED
+    deal_value: float | None = None
+    loss_reason: str | None = None
+
+
+class ProductUpsertRequest(BaseModel):
+    sku: str
+    name: str
+    synonyms: list[str] = []
+    moq_qty: float = 100.0
+    unit: str = "kg"
+    min_price: float
+    list_price: float
+    max_discount_pct: float = 5.0
+    gst_rate: float = 5.0
+
+
 _CMD_RE = re.compile(r"^(CONSUME|SKIP|APPROVE|REJECT|TAKEOVER)\s+(\d+)$", re.I)
 
 
@@ -501,6 +519,70 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/leads/{lead_id}/outcome", dependencies=[Depends(require_dashboard_auth)])
+    def set_lead_outcome(lead_id: int, body: LeadOutcomeRequest) -> dict[str, Any]:
+        target_status = body.status.strip().upper()
+        if target_status not in {"WON", "LOST", "CANCELLED"}:
+            raise HTTPException(status_code=400, detail="status must be WON, LOST, or CANCELLED")
+        with db_session(cfg.db_path) as conn:
+            row = conn.execute("SELECT id FROM leads WHERE id = ?", (lead_id,)).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Lead not found")
+            now = utc_now_iso()
+            conn.execute(
+                """
+                UPDATE leads
+                SET status = ?, deal_value = ?, loss_reason = ?, handoff_human = 1, updated_at = ?
+                WHERE id = ?
+                """,
+                (target_status, body.deal_value, body.loss_reason, now, lead_id),
+            )
+            cancel_followups(conn, lead_id, reason=f"terminal_status_{target_status}")
+            conn.execute(
+                """
+                INSERT INTO audit_log (actor, action, entity_type, entity_id, after_json, created_at)
+                VALUES ('dashboard', 'OUTCOME_SET', 'lead', ?, ?, ?)
+                """,
+                (
+                    str(lead_id),
+                    json.dumps({"status": target_status, "deal_value": body.deal_value, "loss_reason": body.loss_reason}),
+                    now,
+                ),
+            )
+            return {"lead_id": lead_id, "status": target_status, "deal_value": body.deal_value}
+
+    @app.post("/products", dependencies=[Depends(require_dashboard_auth)])
+    def upsert_product(body: ProductUpsertRequest) -> dict[str, Any]:
+        with db_session(cfg.db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO products (sku, name, synonyms_json, moq_qty, unit, min_price, list_price, max_discount_pct, gst_rate, active)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                ON CONFLICT(sku) DO UPDATE SET
+                    name = excluded.name,
+                    synonyms_json = excluded.synonyms_json,
+                    moq_qty = excluded.moq_qty,
+                    unit = excluded.unit,
+                    min_price = excluded.min_price,
+                    list_price = excluded.list_price,
+                    max_discount_pct = excluded.max_discount_pct,
+                    gst_rate = excluded.gst_rate,
+                    active = 1
+                """,
+                (
+                    body.sku.strip().upper(),
+                    body.name.strip(),
+                    json.dumps([s.strip() for s in body.synonyms if s.strip()]),
+                    body.moq_qty,
+                    body.unit.strip(),
+                    body.min_price,
+                    body.list_price,
+                    body.max_discount_pct,
+                    body.gst_rate,
+                ),
+            )
+            return {"sku": body.sku.strip().upper(), "status": "saved"}
 
     @app.get("/whatsapp/webhook")
     def verify_whatsapp_webhook(
