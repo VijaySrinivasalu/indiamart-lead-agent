@@ -11,9 +11,9 @@ from contextlib import asynccontextmanager, suppress
 from datetime import datetime
 from typing import Any
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel
 
@@ -306,19 +306,55 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = cfg
     basic_auth = HTTPBasic(auto_error=False)
 
+    def _session_token() -> str:
+        return hmac.new(
+            cfg.dashboard_password.encode("utf-8"),
+            b"aaas-dashboard-session",
+            hashlib.sha256,
+        ).hexdigest()
+
+    def _login_page_html(error: str = "") -> str:
+        err_html = f"<p style='color:#f87171;font-size:13px;'>{error}</p>" if error else ""
+        return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8" /><title>Sign In — Command Center</title>
+<style>
+  body {{ font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; display: grid; place-items: center; min-height: 100vh; margin: 0; }}
+  form {{ background: #1e293b; padding: 28px; border-radius: 10px; border: 1px solid #334155; width: 320px; }}
+  h2 {{ margin: 0 0 8px; font-size: 18px; }}
+  p {{ color: #94a3b8; font-size: 13px; margin: 0 0 16px; }}
+  input {{ width: 100%; box-sizing: border-box; padding: 10px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #fff; margin-bottom: 12px; }}
+  button {{ width: 100%; padding: 10px; border-radius: 6px; border: none; background: #16a34a; color: #fff; font-weight: 600; cursor: pointer; }}
+</style></head>
+<body>
+  <form method="post" action="/login">
+    <h2>Command Center</h2>
+    <p>Enter your dashboard password to continue.</p>
+    {err_html}
+    <input type="password" name="password" placeholder="Dashboard password" autofocus required />
+    <button type="submit">Sign In</button>
+  </form>
+</body></html>"""
+
     def require_dashboard_auth(
+        request: Request,
         credentials: HTTPBasicCredentials | None = Depends(basic_auth),
     ) -> None:
         if not cfg.dashboard_password:
             return
-        if not credentials or not secrets.compare_digest(
+        cookie_val = request.cookies.get("aaas_session", "")
+        cookie_ok = bool(cookie_val) and secrets.compare_digest(cookie_val, _session_token())
+        basic_ok = bool(credentials) and secrets.compare_digest(
             credentials.password, cfg.dashboard_password
-        ):
-            raise HTTPException(
-                status_code=401,
-                detail="Unauthorized",
-                headers={"WWW-Authenticate": "Basic"},
-            )
+        )
+        if cookie_ok or basic_ok:
+            return
+        if "text/html" in request.headers.get("accept", ""):
+            raise HTTPException(status_code=401, detail="Login required")
+        raise HTTPException(
+            status_code=401,
+            detail="Unauthorized",
+            headers={"WWW-Authenticate": "Basic"},
+        )
 
     def verify_meta_signature(raw_body: bytes, signature_header: str) -> None:
         if not cfg.meta_app_secret:
@@ -333,6 +369,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         provided = signature_header.split("=", 1)[1].strip()
         if not secrets.compare_digest(expected, provided):
             raise HTTPException(status_code=403, detail="Invalid X-Hub-Signature-256")
+
+    @app.exception_handler(HTTPException)
+    async def auth_html_handler(request: Request, exc: HTTPException):
+        if exc.status_code == 401 and "text/html" in request.headers.get("accept", ""):
+            return HTMLResponse(_login_page_html(), status_code=401)
+        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
+
+    @app.get("/login", response_class=HTMLResponse, include_in_schema=False)
+    def login_get() -> HTMLResponse:
+        return HTMLResponse(_login_page_html())
+
+    @app.post("/login", include_in_schema=False)
+    def login_post(password: str = Form(...)):
+        if cfg.dashboard_password and not secrets.compare_digest(password, cfg.dashboard_password):
+            return HTMLResponse(_login_page_html("Incorrect password"), status_code=401)
+        resp = RedirectResponse(url="/dashboard", status_code=303)
+        resp.set_cookie("aaas_session", _session_token(), httponly=True, samesite="lax")
+        return resp
 
     @app.get("/", include_in_schema=False)
     def root() -> RedirectResponse:

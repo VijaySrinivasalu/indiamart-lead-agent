@@ -26,6 +26,16 @@ def test_dashboard_basic_auth_protection(tmp_path: Path) -> None:
         assert client.get("/dashboard", auth=("admin", "super-secret-pass")).status_code == 200
         assert client.get("/metrics", auth=("owner", "super-secret-pass")).status_code == 200
 
+        # Browser HTML form login sets session cookie
+        html_401 = client.get("/dashboard", headers={"Accept": "text/html"})
+        assert html_401.status_code == 401
+        assert "Sign In" in html_401.text
+        bad_login = client.post("/login", data={"password": "wrong"})
+        assert bad_login.status_code == 401
+        ok_login = client.post("/login", data={"password": "super-secret-pass"}, follow_redirects=False)
+        assert ok_login.status_code == 303
+        assert client.get("/dashboard").status_code == 200
+
 
 def test_meta_webhook_hmac_and_verify_token(tmp_path: Path) -> None:
     secret = "test-meta-app-secret"
