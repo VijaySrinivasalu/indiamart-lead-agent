@@ -217,3 +217,10 @@ def test_affirmative_yes_triggers_quote_and_bare_price_keeps_qty(tmp_path: Path)
             json={"sender": "919833344455", "text": "Need sample", "message_id": "ctx-3"},
         ).json()
         assert r_sample["action"] == "sample_requested"
+
+        # Replying "chennai - 21" after sample address prompt must NOT parse 21 as qty
+        r_addr = client.post(
+            "/whatsapp/simulate-inbound",
+            json={"sender": "919833344455", "text": "chennai - 21", "message_id": "ctx-4"},
+        ).json()
+        assert r_addr["action"] == "sample_address_captured"

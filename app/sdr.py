@@ -213,6 +213,29 @@ def handle_buyer_message(
 
     bot_asked_price = any(k in last_bot_msg for k in ("price", "rate", "target"))
     bot_offered_quote = any(k in last_bot_msg for k in ("quote", "quotation"))
+    bot_asked_address = any(k in last_bot_msg for k in ("address", "pin code", "pincode", "postal", "shipping", "sample"))
+
+    explicit_quote_words = any(w in cleaned for w in ("quote", "rate", "price", "quotation", "bhejo"))
+    if bot_asked_address and not explicit_quote_words and unit_qty is None and not explicit_qty_match:
+        send_whatsapp_message(
+            conn,
+            settings,
+            lead_id=lead_id,
+            to_number=str(lead["sender_mobile"] or settings.buyer_test_wa_number),
+            body=f"Got it—we've noted your sample delivery address ({text.strip()}). Our team will arrange the dispatch and update you shortly!",
+            message_kind="freeform",
+            idempotency_key=f"sdr_reply_{inbound_msg_id}",
+        )
+        send_whatsapp_message(
+            conn,
+            settings,
+            lead_id=lead_id,
+            to_number=settings.rep_wa_number or "910000000001",
+            body=f"[Sample Address] Lead #{lead_id} ({lead['sender_name'] or 'Buyer'}): {text.strip()}",
+            message_kind="rep_alert",
+            idempotency_key=f"sample_addr_{lead_id}_{inbound_msg_id}",
+        )
+        return {"action": "sample_address_captured", "reply_sent": True}
 
     new_qty: float | None = unit_qty
     if new_qty is None and explicit_qty_match:
