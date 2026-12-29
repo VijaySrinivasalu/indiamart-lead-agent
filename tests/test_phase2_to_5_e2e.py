@@ -210,3 +210,10 @@ def test_affirmative_yes_triggers_quote_and_bare_price_keeps_qty(tmp_path: Path)
             q = conn.execute("SELECT qty, unit_price FROM quotes ORDER BY id DESC LIMIT 1").fetchone()
             assert float(q["qty"]) == 500.0
             assert float(q["unit_price"]) == 320.0
+
+        # Replying "Need sample" must NOT create another bulk quote
+        r_sample = client.post(
+            "/whatsapp/simulate-inbound",
+            json={"sender": "919833344455", "text": "Need sample", "message_id": "ctx-3"},
+        ).json()
+        assert r_sample["action"] == "sample_requested"
