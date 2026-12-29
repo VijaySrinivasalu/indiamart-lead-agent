@@ -165,3 +165,48 @@ def test_stop_opt_out_and_seven_day_cap(tmp_path: Path) -> None:
         dash = client.get("/dashboard")
         assert dash.status_code == 200
         assert "IndiaMART Lead Conversion" in dash.text
+
+
+def test_affirmative_yes_triggers_quote_and_bare_price_keeps_qty(tmp_path: Path) -> None:
+    client, cfg = _make_client(tmp_path)
+    with client:
+        res = client.post(
+            "/indiamart/webhook",
+            json={
+                "UNIQUE_QUERY_ID": "IM-CTX-1",
+                "QUERY_TYPE": "W",
+                "SENDER_MOBILE": "9833344455",
+                "SENDER_STATE": "Tamil Nadu",
+                "QUERY_PRODUCT_NAME": "Single Jersey Knitted Fabric 180 GSM",
+                "QUERY_MESSAGE": "Need 500 kg",
+            },
+        ).json()
+        lead_id = res["lead_id"]
+
+        # Opener asks "would you like the price/quote right here?" -> replying "Yes" triggers quote
+        r_yes = client.post(
+            "/whatsapp/simulate-inbound",
+            json={"sender": "919833344455", "text": "Yes", "message_id": "ctx-1"},
+        ).json()
+        assert r_yes["action"] == "quote_created"
+        assert r_yes["quote_status"] == "APPROVED"
+
+        # If bot previously asked target price, bare "320" is parsed as requested_price (not qty=320)
+        with db_session(cfg.db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO messages (lead_id, direction, channel, message_kind, body, idempotency_key, status, created_at)
+                VALUES (?, 'outbound', 'whatsapp', 'freeform', 'Could you share your target price range?', 'ctx-ask-price', 'SIMULATED_SENT', '2026-12-29T00:00:00')
+                """,
+                (lead_id,),
+            )
+        r_price = client.post(
+            "/whatsapp/simulate-inbound",
+            json={"sender": "919833344455", "text": "320", "message_id": "ctx-2"},
+        ).json()
+        assert r_price["action"] == "quote_created"
+        assert r_price["quote_status"] == "PENDING_APPROVAL"
+        with db_session(cfg.db_path) as conn:
+            q = conn.execute("SELECT qty, unit_price FROM quotes ORDER BY id DESC LIMIT 1").fetchone()
+            assert float(q["qty"]) == 500.0
+            assert float(q["unit_price"]) == 320.0
