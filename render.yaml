@@ -1,0 +1,31 @@
+services:
+  - type: web
+    name: indiamart-lead-agent
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - key: DAILY_CREDIT_CAP
+        value: "10"
+      - key: CREDIT_STARTING_BALANCE
+        value: "100"
+      - key: LLM_BASE_URL
+        value: "https://api.groq.com/openai/v1"
+      - key: LLM_MODEL
+        value: "openai/gpt-oss-20b"
+      - key: LLM_API_KEY
+        sync: false
+      - key: META_WA_TOKEN
+        sync: false
+      - key: META_PHONE_NUMBER_ID
+        sync: false
+      - key: META_APP_SECRET
+        sync: false
+      - key: META_WA_VERIFY_TOKEN
+        sync: false
+      - key: REP_WA_NUMBER
+        sync: false
+      - key: BUYER_TEST_WA_NUMBER
+        sync: false
+      - key: DASHBOARD_PASSWORD
+        sync: false

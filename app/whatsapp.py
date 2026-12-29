@@ -1,0 +1,196 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from typing import Any
+
+import httpx
+
+from app.config import Settings
+from app.db import utc_now_iso
+from app.intake.normalizer import normalize_phone
+
+
+def _log_error(
+    conn: sqlite3.Connection,
+    *,
+    component: str,
+    error_code: str,
+    detail: str,
+    lead_id: int | None = None,
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO error_log (component, error_code, detail, lead_id, created_at)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (component, error_code, detail, lead_id, utc_now_iso()),
+    )
+
+
+def send_whatsapp_message(
+    conn: sqlite3.Connection,
+    settings: Settings,
+    *,
+    lead_id: int,
+    to_number: str,
+    body: str,
+    message_kind: str,  # 'template_opener' | 'freeform' | 'rep_alert'
+    idempotency_key: str,
+) -> dict[str, Any]:
+    """Send (or dry-run log) a WhatsApp message with strict idempotency."""
+    existing = conn.execute(
+        "SELECT id, status FROM messages WHERE idempotency_key = ?",
+        (idempotency_key,),
+    ).fetchone()
+    if existing:
+        return {"sent_now": False, "status": str(existing["status"]), "message_id": int(existing["id"])}
+
+    phone = normalize_phone(to_number)
+    now = utc_now_iso()
+
+    if not phone:
+        cur = conn.execute(
+            """
+            INSERT INTO messages (lead_id, direction, channel, message_kind, body, idempotency_key, status, error_code, created_at)
+            VALUES (?, 'outbound', 'whatsapp', ?, ?, ?, 'SKIPPED_NO_PHONE', 'NO_PHONE', ?)
+            """,
+            (lead_id, message_kind, body, idempotency_key, now),
+        )
+        return {"sent_now": False, "status": "SKIPPED_NO_PHONE", "message_id": int(cur.lastrowid)}
+
+    # Dry-run mode when Meta credentials are not configured (₹0 local simulation)
+    if not settings.meta_wa_token or not settings.meta_phone_number_id:
+        cur = conn.execute(
+            """
+            INSERT INTO messages (lead_id, direction, channel, message_kind, body, idempotency_key, status, created_at)
+            VALUES (?, 'outbound', 'whatsapp', ?, ?, ?, 'SIMULATED_SENT', ?)
+            """,
+            (lead_id, message_kind, body, idempotency_key, now),
+        )
+        return {"sent_now": True, "status": "SIMULATED_SENT", "message_id": int(cur.lastrowid)}
+
+    url = f"https://graph.facebook.com/v21.0/{settings.meta_phone_number_id}/messages"
+    headers = {
+        "Authorization": f"Bearer {settings.meta_wa_token}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "messaging_product": "whatsapp",
+        "to": phone,
+        "type": "text",
+        "text": {"body": body},
+    }
+
+    status = "SENT"
+    error_code = ""
+    try:
+        with httpx.Client(timeout=10.0) as client:
+            resp = client.post(url, headers=headers, json=payload)
+        if resp.status_code >= 400:
+            status = "FAILED"
+            try:
+                err_obj = resp.json().get("error", {})
+                error_code = str(err_obj.get("code") or resp.status_code)
+                detail = str(err_obj.get("message") or resp.text)
+            except Exception:
+                error_code = str(resp.status_code)
+                detail = resp.text
+            _log_error(
+                conn,
+                component="whatsapp",
+                error_code=error_code,
+                detail=detail,
+                lead_id=lead_id,
+            )
+    except Exception as exc:
+        status = "FAILED"
+        error_code = "NETWORK_ERROR"
+        _log_error(
+            conn,
+            component="whatsapp",
+            error_code=error_code,
+            detail=str(exc),
+            lead_id=lead_id,
+        )
+
+    cur = conn.execute(
+        """
+        INSERT INTO messages (lead_id, direction, channel, message_kind, body, idempotency_key, status, error_code, created_at)
+        VALUES (?, 'outbound', 'whatsapp', ?, ?, ?, ?, ?, ?)
+        """,
+        (lead_id, message_kind, body, idempotency_key, status, error_code or None, now),
+    )
+    return {
+        "sent_now": status == "SENT",
+        "status": status,
+        "error_code": error_code,
+        "message_id": int(cur.lastrowid),
+    }
+
+
+def send_template_opener(
+    conn: sqlite3.Connection,
+    settings: Settings,
+    *,
+    lead_row: sqlite3.Row,
+    company_display: str = "Tirupur Textiles",
+) -> dict[str, Any]:
+    """Send the contextual first-response opener and record first_response_at."""
+    lead_id = int(lead_row["id"])
+    name = lead_row["sender_name"] or "Sir/Madam"
+    product = lead_row["product_name"] or "your textile requirement"
+    city = f" for delivery to {lead_row['city']}" if lead_row["city"] else ""
+    qty_part = f" (qty ~{int(lead_row['parsed_qty'])} kg)" if lead_row["parsed_qty"] else ""
+
+    body = (
+        f"Namaste {name}, this is {company_display}. "
+        f"We received your IndiaMART enquiry for {product}{qty_part}{city}. "
+        f"Stock is available—would you like the price/quote right here on WhatsApp or a quick call?"
+    )
+
+    res = send_whatsapp_message(
+        conn,
+        settings,
+        lead_id=lead_id,
+        to_number=str(lead_row["sender_mobile"] or settings.buyer_test_wa_number),
+        body=body,
+        message_kind="template_opener",
+        idempotency_key=f"opener_lead_{lead_id}",
+    )
+
+    if res["status"] in {"SENT", "SIMULATED_SENT"} and not lead_row["first_response_at"]:
+        now = utc_now_iso()
+        conn.execute(
+            "UPDATE leads SET first_response_at = ?, status = 'ACK_SENT', updated_at = ? WHERE id = ?",
+            (now, now, lead_id),
+        )
+    return res
+
+
+def notify_rep_buylead(
+    conn: sqlite3.Connection,
+    settings: Settings,
+    *,
+    lead_row: sqlite3.Row,
+    remaining_credits: int,
+) -> dict[str, Any]:
+    """First-5 Copilot: instant alert to Rep WhatsApp with 1-tap CONSUME / SKIP."""
+    lead_id = int(lead_row["id"])
+    body = (
+        f"[First-5 Copilot] New BuyLead #{lead_id}\n"
+        f"Product: {lead_row['product_name']}\n"
+        f"City/State: {lead_row['city']}, {lead_row['state']}\n"
+        f"Score: {lead_row['score']}/100 | Credits left: {remaining_credits}\n"
+        f"Msg: {str(lead_row['message'] or '')[:140]}\n\n"
+        f"Reply: CONSUME {lead_id}  or  SKIP {lead_id}"
+    )
+    return send_whatsapp_message(
+        conn,
+        settings,
+        lead_id=lead_id,
+        to_number=settings.rep_wa_number or "910000000001",
+        body=body,
+        message_kind="rep_alert",
+        idempotency_key=f"copilot_alert_lead_{lead_id}",
+    )

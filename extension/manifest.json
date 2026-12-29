@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "IndiaMART Lead Radar Copilot",
+  "version": "0.1.0",
+  "description": "Read-only copilot that scores visible IndiaMART BuyLeads against your keywords and syncs matches to your Command Center.",
+  "permissions": ["activeTab", "storage"],
+  "host_permissions": [
+    "https://seller.indiamart.com/*",
+    "http://127.0.0.1:8095/*"
+  ],
+  "action": {
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://seller.indiamart.com/*", "file:///*mock_indiamart_portal.html*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
