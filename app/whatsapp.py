@@ -84,6 +84,7 @@ def send_whatsapp_message(
 
     status = "SENT"
     error_code = ""
+    external_msg_id = ""
     try:
         with httpx.Client(timeout=10.0) as client:
             resp = client.post(url, headers=headers, json=payload)
@@ -103,6 +104,13 @@ def send_whatsapp_message(
                 detail=detail,
                 lead_id=lead_id,
             )
+        else:
+            try:
+                msgs_arr = resp.json().get("messages") or []
+                if msgs_arr:
+                    external_msg_id = str(msgs_arr[0].get("id") or "")
+            except Exception:
+                pass
     except Exception as exc:
         status = "FAILED"
         error_code = "NETWORK_ERROR"
@@ -116,10 +124,10 @@ def send_whatsapp_message(
 
     cur = conn.execute(
         """
-        INSERT INTO messages (lead_id, direction, channel, message_kind, body, idempotency_key, status, error_code, created_at)
-        VALUES (?, 'outbound', 'whatsapp', ?, ?, ?, ?, ?, ?)
+        INSERT INTO messages (lead_id, direction, channel, message_kind, body, idempotency_key, external_message_id, status, error_code, created_at)
+        VALUES (?, 'outbound', 'whatsapp', ?, ?, ?, ?, ?, ?, ?)
         """,
-        (lead_id, message_kind, body, idempotency_key, status, error_code or None, now),
+        (lead_id, message_kind, body, idempotency_key, external_msg_id or None, status, error_code or None, now),
     )
     return {
         "sent_now": status == "SENT",

@@ -87,6 +87,7 @@ CREATE TABLE IF NOT EXISTS messages (
     message_kind TEXT NOT NULL DEFAULT 'freeform',
     body TEXT NOT NULL,
     idempotency_key TEXT UNIQUE,
+    external_message_id TEXT,
     status TEXT NOT NULL DEFAULT 'QUEUED',
     error_code TEXT,
     created_at TEXT NOT NULL
@@ -149,6 +150,13 @@ CREATE TABLE IF NOT EXISTS audit_log (
     after_json TEXT,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS sender_sessions (
+    phone TEXT PRIMARY KEY,
+    candidate_lead_ids_json TEXT,
+    selected_lead_id INTEGER,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -181,6 +189,9 @@ def init_db(db_path: str, starting_credits: int = 100) -> None:
             conn.execute("ALTER TABLE leads ADD COLUMN deal_value REAL")
         if "loss_reason" not in existing_cols:
             conn.execute("ALTER TABLE leads ADD COLUMN loss_reason TEXT")
+        msg_cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+        if "external_message_id" not in msg_cols:
+            conn.execute("ALTER TABLE messages ADD COLUMN external_message_id TEXT")
         for p in DEFAULT_PRODUCTS:
             conn.execute(
                 """

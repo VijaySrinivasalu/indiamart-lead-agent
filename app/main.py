@@ -32,7 +32,7 @@ from app.rules import (
     get_daily_credits_spent,
 )
 from app.sdr import handle_buyer_message, trigger_human_handoff
-from app.whatsapp import notify_rep_buylead, send_template_opener
+from app.whatsapp import notify_rep_buylead, send_template_opener, send_whatsapp_message
 
 
 class EmailAlertPayload(BaseModel):
@@ -46,6 +46,7 @@ class InboundWhatsAppSim(BaseModel):
     text: str
     message_id: str = ""
     lead_id: int | None = None
+    context_wamid: str = ""
 
 
 class FollowupRunRequest(BaseModel):
@@ -82,7 +83,7 @@ class ProductUpsertRequest(BaseModel):
     gst_rate: float = 5.0
 
 
-_CMD_RE = re.compile(r"^(CONSUME|SKIP|APPROVE|REJECT|TAKEOVER)\s+(\d+)$", re.I)
+_CMD_RE = re.compile(r"^(CONSUME|SKIP|APPROVE|REJECT|TAKEOVER)(?:\s+(\d+))?$", re.I)
 
 
 def ingest_normalized_lead(
@@ -230,15 +231,30 @@ def _handle_inbound_whatsapp(
     text: str,
     message_id: str,
     lead_id: int | None = None,
+    context_wamid: str = "",
 ) -> dict[str, Any]:
     sender_norm = normalize_phone(sender)
     rep_norm = normalize_phone(settings.rep_wa_number)
     cmd_match = _CMD_RE.match(text.strip())
 
-    # Operator / Rep command handling
+    # Operator / Rep command handling (supports explicit ID or swipe-reply context_wamid)
     if cmd_match and (not rep_norm or sender_norm == rep_norm):
         cmd = cmd_match.group(1).upper()
-        target_id = int(cmd_match.group(2))
+        target_id_str = cmd_match.group(2)
+        target_id: int | None = int(target_id_str) if target_id_str else None
+        if target_id is None and context_wamid:
+            ctx_row = conn.execute(
+                "SELECT lead_id, idempotency_key FROM messages WHERE external_message_id = ? LIMIT 1",
+                (context_wamid,),
+            ).fetchone()
+            if ctx_row:
+                idem = str(ctx_row["idempotency_key"] or "")
+                if cmd in {"APPROVE", "REJECT"} and idem.startswith("quote_approval_"):
+                    target_id = int(idem.split("quote_approval_", 1)[1])
+                else:
+                    target_id = int(ctx_row["lead_id"])
+        if target_id is None:
+            return {"action": "missing_target_id", "command": cmd}
         if cmd == "CONSUME":
             debited_now, bal = consume_lead_credit(conn, target_id)
             row = conn.execute("SELECT * FROM leads WHERE id = ?", (target_id,)).fetchone()
@@ -268,15 +284,93 @@ def _handle_inbound_whatsapp(
             trigger_human_handoff(conn, settings, lead_id=target_id, reason="Manual rep TAKEOVER command")
             return {"command": "TAKEOVER", "lead_id": target_id, "handoff_human": True}
 
-    # Buyer reply routing
+    # Buyer reply routing (1. explicit lead_id, 2. swipe-reply context_wamid, 3. open leads disambiguation)
     resolved_lead_id = lead_id
-    if resolved_lead_id is None:
-        row = conn.execute(
-            "SELECT id FROM leads WHERE sender_mobile = ? ORDER BY id DESC LIMIT 1",
-            (sender_norm,),
+    if resolved_lead_id is None and context_wamid:
+        ctx_row = conn.execute(
+            "SELECT lead_id FROM messages WHERE external_message_id = ? LIMIT 1",
+            (context_wamid,),
         ).fetchone()
-        if row:
-            resolved_lead_id = int(row["id"])
+        if ctx_row:
+            resolved_lead_id = int(ctx_row["lead_id"])
+            conn.execute(
+                """
+                INSERT INTO sender_sessions (phone, candidate_lead_ids_json, selected_lead_id, updated_at)
+                VALUES (?, NULL, ?, ?)
+                ON CONFLICT(phone) DO UPDATE SET selected_lead_id = excluded.selected_lead_id, updated_at = excluded.updated_at
+                """,
+                (sender_norm, resolved_lead_id, utc_now_iso()),
+            )
+
+    if resolved_lead_id is None:
+        open_rows = conn.execute(
+            """
+            SELECT id, product_name FROM leads
+            WHERE sender_mobile = ? AND status NOT IN ('REJECTED', 'SKIPPED', 'CAP_EXCEEDED', 'WON', 'LOST', 'OPTED_OUT')
+            ORDER BY id ASC
+            """,
+            (sender_norm,),
+        ).fetchall()
+        if len(open_rows) == 1:
+            resolved_lead_id = int(open_rows[0]["id"])
+        elif len(open_rows) >= 2:
+            sess = conn.execute(
+                "SELECT candidate_lead_ids_json, selected_lead_id FROM sender_sessions WHERE phone = ?",
+                (sender_norm,),
+            ).fetchone()
+            open_ids = [int(r["id"]) for r in open_rows]
+            stripped = text.strip()
+            if stripped.isdigit() and sess and sess["candidate_lead_ids_json"]:
+                cand_ids = json.loads(sess["candidate_lead_ids_json"])
+                idx = int(stripped) - 1
+                if 0 <= idx < len(cand_ids):
+                    picked_id = int(cand_ids[idx])
+                    picked_row = next((r for r in open_rows if int(r["id"]) == picked_id), None)
+                    conn.execute(
+                        "UPDATE sender_sessions SET selected_lead_id = ?, candidate_lead_ids_json = NULL, updated_at = ? WHERE phone = ?",
+                        (picked_id, utc_now_iso(), sender_norm),
+                    )
+                    prod = str(picked_row["product_name"]) if picked_row else f"Lead #{picked_id}"
+                    send_whatsapp_message(
+                        conn,
+                        settings,
+                        lead_id=picked_id,
+                        to_number=sender_norm,
+                        body=f"Got it—continuing with #{picked_id} ({prod}). How can I help?",
+                        message_kind="freeform",
+                        idempotency_key=f"disambig_pick_{message_id or utc_now_iso()}",
+                    )
+                    return {"action": "lead_selected", "lead_id": picked_id}
+            if sess and sess["selected_lead_id"] and int(sess["selected_lead_id"]) in open_ids:
+                resolved_lead_id = int(sess["selected_lead_id"])
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO sender_sessions (phone, candidate_lead_ids_json, selected_lead_id, updated_at)
+                    VALUES (?, ?, NULL, ?)
+                    ON CONFLICT(phone) DO UPDATE SET candidate_lead_ids_json = excluded.candidate_lead_ids_json, selected_lead_id = NULL, updated_at = excluded.updated_at
+                    """,
+                    (sender_norm, json.dumps(open_ids), utc_now_iso()),
+                )
+                lines = [f"{i + 1}) {r['product_name']} (#{r['id']})" for i, r in enumerate(open_rows)]
+                prompt_txt = "You have multiple open enquiries:\n" + "\n".join(lines) + "\nReply with a number (e.g. 1) or swipe-reply to a specific message."
+                send_whatsapp_message(
+                    conn,
+                    settings,
+                    lead_id=open_ids[0],
+                    to_number=sender_norm,
+                    body=prompt_txt,
+                    message_kind="freeform",
+                    idempotency_key=f"disambig_ask_{message_id or utc_now_iso()}",
+                )
+                return {"action": "disambiguation_requested", "candidates": open_ids}
+        else:
+            row = conn.execute(
+                "SELECT id FROM leads WHERE sender_mobile = ? ORDER BY id DESC LIMIT 1",
+                (sender_norm,),
+            ).fetchone()
+            if row:
+                resolved_lead_id = int(row["id"])
     if resolved_lead_id is None:
         return {"action": "unknown_sender", "sender": sender_norm}
 
@@ -631,6 +725,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             sender=str(msg.get("from", "")),
                             text=str(msg.get("text", {}).get("body", "")),
                             message_id=str(msg.get("id", "")),
+                            context_wamid=str(msg.get("context", {}).get("id", "")),
                         )
                         results.append(res)
         return {"processed": len(results), "results": results}
@@ -645,6 +740,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 text=body.text,
                 message_id=body.message_id,
                 lead_id=body.lead_id,
+                context_wamid=body.context_wamid,
             )
 
     @app.post("/followups/run")
