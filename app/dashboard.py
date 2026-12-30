@@ -187,8 +187,13 @@ def render_dashboard_html(conn: sqlite3.Connection, settings: Settings) -> str:
   </style>
 </head>
 <body>
-  <h1>IndiaMART Lead Conversion — Command Center</h1>
-  <div class="sub">Zero-Cost PoC | Portal Copilot + Deterministic Lead Engine + WhatsApp SDR</div>
+  <div style="display:flex;justify-content:space-between;align-items:center;">
+    <div>
+      <h1>IndiaMART Lead Conversion — Command Center</h1>
+      <div class="sub">Zero-Cost PoC | Portal Copilot + Deterministic Lead Engine + WhatsApp SDR</div>
+    </div>
+    <button class="btn btn-no" onclick="resetDemo()">Reset Demo Data</button>
+  </div>
 
   <div class="cards" style="grid-template-columns: repeat(5, minmax(150px, 1fr));">
     <div class="card"><div class="label">Median Speed-to-Lead</div><div class="val">{med_display}</div></div>
@@ -299,6 +304,11 @@ def render_dashboard_html(conn: sqlite3.Connection, settings: Settings) -> str:
         body: JSON.stringify(body)
       }});
       if (r.ok) location.reload(); else alert('Failed to save SKU');
+    }}
+    async function resetDemo() {{
+      if (!confirm('Clear all leads, chats, quotes, and follow-ups (keeps your SKU catalog)?')) return;
+      const r = await fetch('/admin/reset-demo', {{ method: 'POST' }});
+      if (r.ok) location.reload(); else alert('Reset failed');
     }}
   </script>
 </body>

@@ -122,3 +122,19 @@ def test_portal_batch_skip_unlock_and_dashboard_actions(tmp_path: Path) -> None:
         ).json()
         assert r3["matched_sku"] == "YARN-20S-CARDED"
         assert r3["lead_status"] == "ELIGIBLE"
+
+        # 7. Reset Demo Data clears leads/messages/quotes while keeping custom SKU
+        rst = client.post("/admin/reset-demo").json()
+        assert rst["status"] == "reset_complete"
+        assert client.get("/leads").json() == []
+        r4 = client.post(
+            "/indiamart/webhook",
+            json={
+                "UNIQUE_QUERY_ID": "IM-POST-RESET",
+                "QUERY_TYPE": "W",
+                "SENDER_STATE": "Tamil Nadu",
+                "QUERY_PRODUCT_NAME": "20s carded",
+                "QUERY_MESSAGE": "Need 150 kg",
+            },
+        ).json()
+        assert r4["matched_sku"] == "YARN-20S-CARDED"

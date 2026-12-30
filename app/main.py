@@ -680,6 +680,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
             return {"sku": body.sku.strip().upper(), "status": "saved"}
 
+    @app.post("/admin/reset-demo", dependencies=[Depends(require_dashboard_auth)])
+    def reset_demo_data() -> dict[str, Any]:
+        """Clear all test leads/messages/quotes/followups while keeping products catalog intact."""
+        with db_session(db_target) as conn:
+            for tbl in (
+                "followups",
+                "quotes",
+                "messages",
+                "consents",
+                "lead_events",
+                "credit_ledger",
+                "error_log",
+                "audit_log",
+                "sender_sessions",
+                "leads",
+            ):
+                conn.execute(f"DELETE FROM {tbl}")
+            conn.execute(
+                """
+                INSERT INTO credit_ledger (lead_id, action, credits_delta, balance_after, idempotency_key, created_at)
+                VALUES (NULL, 'SEED', ?, ?, 'seed_initial_credits', ?)
+                """,
+                (cfg.credit_starting_balance, cfg.credit_starting_balance, utc_now_iso()),
+            )
+        return {"status": "reset_complete", "credit_balance": cfg.credit_starting_balance}
+
     @app.get("/whatsapp/webhook")
     def verify_whatsapp_webhook(
         hub_mode: str = Query(default="", alias="hub.mode"),
