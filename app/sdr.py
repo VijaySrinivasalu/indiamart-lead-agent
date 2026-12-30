@@ -27,6 +27,7 @@ _CALL_PHRASES = ("quick call", "call me", "callback", "call back", "phone call",
 _QUOTE_WORDS = ("quote", "rate", "price", "quotation", "bhejo", "cost", "pricing")
 _SAMPLE_WORDS = ("sample", "swatch", "courier")
 _HOT_WORDS = ("urgent", "confirm", "order", "dispatch", "advance", "buy now")
+_THANKS_RE = re.compile(r"\b(?:thanks|thank you|thank u|thx|ty)\b", re.I)
 
 
 def _get_recent_history(conn: Any, lead_id: int, limit: int = 8) -> list[dict[str, str]]:
@@ -280,6 +281,12 @@ def handle_buyer_message(
             idempotency_key=f"sample_addr_{lead_id}_{inbound_msg_id}",
         )
         return {"action": "sample_address_captured", "reply_sent": True}
+
+    # 5b. Polite closing / thanks (never re-pitch quote/qty)
+    if len(cleaned) <= 30 and _THANKS_RE.search(cleaned) and not explicit_quote and not explicit_sample:
+        _set_stage(conn, lead_id, "IDLE")
+        _reply("You're welcome! Let us know whenever you'd like to confirm dispatch or need anything else.")
+        return {"action": "closing_reply", "reply_sent": True}
 
     # 6. Status/update check while awaiting manager approval -> never duplicate quote!
     if stage == "PENDING_QUOTE_APPROVAL" and (cleaned in _STATUS_WORDS or "update" in cleaned or "status" in cleaned):

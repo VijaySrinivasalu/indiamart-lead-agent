@@ -86,6 +86,14 @@ def test_full_sample_and_address_state_machine_without_looping(tmp_path: Path) -
         assert r4["action"] == "qualifying_reply"
         assert "noted your sample delivery address" not in _last_bot_reply(cfg.db_path, lid).lower()
 
+        # 5. 'Thanks' gets a warm closing without repeating 250 kg
+        r5 = client.post(
+            "/whatsapp/simulate-inbound",
+            json={"sender": "919800011122", "text": "Thanks", "message_id": "e5"},
+        ).json()
+        assert r5["action"] == "closing_reply"
+        assert "welcome" in _last_bot_reply(cfg.db_path, lid).lower()
+
 
 def test_pending_approval_update_and_rejection_explanation(tmp_path: Path) -> None:
     """Covers: below-policy quote -> 'update?' doesn't duplicate -> REJECT -> 'update?' explains range."""
