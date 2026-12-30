@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS leads (
     eligibility_reason TEXT,
     handoff_human INTEGER NOT NULL DEFAULT 0,
     opt_out INTEGER NOT NULL DEFAULT 0,
+    bot_stage TEXT NOT NULL DEFAULT 'IDLE',
     deal_value REAL,
     loss_reason TEXT,
     first_response_at TEXT,
@@ -254,12 +255,16 @@ def db_session(db_target: str) -> Iterator[Any]:
 def init_db(db_target: str, starting_credits: int = 100) -> None:
     with db_session(db_target) as conn:
         conn.executescript(SCHEMA_SQL)
-        if not is_postgres_target(db_target):
+        if is_postgres_target(db_target):
+            conn.execute("ALTER TABLE leads ADD COLUMN IF NOT EXISTS bot_stage TEXT NOT NULL DEFAULT 'IDLE'")
+        else:
             existing_cols = {r["name"] for r in conn.execute("PRAGMA table_info(leads)").fetchall()}
             if "deal_value" not in existing_cols:
                 conn.execute("ALTER TABLE leads ADD COLUMN deal_value REAL")
             if "loss_reason" not in existing_cols:
                 conn.execute("ALTER TABLE leads ADD COLUMN loss_reason TEXT")
+            if "bot_stage" not in existing_cols:
+                conn.execute("ALTER TABLE leads ADD COLUMN bot_stage TEXT NOT NULL DEFAULT 'IDLE'")
             msg_cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
             if "external_message_id" not in msg_cols:
                 conn.execute("ALTER TABLE messages ADD COLUMN external_message_id TEXT")

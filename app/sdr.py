@@ -20,9 +20,14 @@ _PRICE_RE = re.compile(r"(?:rs\.?|inr|₹|@)\s*(\d+(?:\.\d+)?)", re.I)
 _EXPLICIT_QTY_RE = re.compile(r"(?:qty|quantity)\s*[:\-]?\s*(\d+(?:\.\d+)?)", re.I)
 _BARE_NUM_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*$")
 _AFFIRMATIVE = {"yes", "y", "yeah", "yup", "haan", "ha", "ok", "okay", "sure", "please", "send"}
+_STATUS_WORDS = {"update", "status", "any update", "update?", "status?", "news", "any news?"}
+_CALL_PHRASES = ("quick call", "call me", "callback", "call back", "phone call", "speak to")
+_QUOTE_WORDS = ("quote", "rate", "price", "quotation", "bhejo", "cost", "pricing")
+_SAMPLE_WORDS = ("sample", "swatch", "courier")
+_HOT_WORDS = ("urgent", "confirm", "order", "dispatch", "advance", "buy now")
 
 
-def _get_recent_history(conn: sqlite3.Connection, lead_id: int, limit: int = 8) -> list[dict[str, str]]:
+def _get_recent_history(conn: Any, lead_id: int, limit: int = 8) -> list[dict[str, str]]:
     rows = conn.execute(
         """
         SELECT direction, body FROM messages
@@ -38,22 +43,37 @@ def _get_recent_history(conn: sqlite3.Connection, lead_id: int, limit: int = 8) 
     return history
 
 
-def _get_product_context(conn: sqlite3.Connection, sku: str | None) -> dict[str, Any] | None:
+def _get_product_context(conn: Any, sku: str | None) -> dict[str, Any] | None:
     if not sku:
         return None
     row = conn.execute("SELECT * FROM products WHERE sku = ?", (sku,)).fetchone()
     return dict(row) if row else None
 
 
+def _set_stage(conn: Any, lead_id: int, stage: str, *, lead_status: str | None = None) -> None:
+    now = utc_now_iso()
+    if lead_status:
+        conn.execute(
+            "UPDATE leads SET bot_stage = ?, status = ?, updated_at = ? WHERE id = ?",
+            (stage, lead_status, now, lead_id),
+        )
+    else:
+        conn.execute(
+            "UPDATE leads SET bot_stage = ?, updated_at = ? WHERE id = ?",
+            (stage, now, lead_id),
+        )
+
+
 def _call_llm_if_configured(
     settings: Settings,
     *,
-    lead: sqlite3.Row,
+    lead: Any,
     product: dict[str, Any] | None,
     history: list[dict[str, str]],
+    stage: str,
     buyer_text: str,
 ) -> dict[str, Any] | None:
-    """OpenAI-compatible LLM call with conversation history and catalog bounds."""
+    """OpenAI-compatible LLM call with conversation history, explicit stage, and catalog bounds."""
     if not settings.llm_base_url:
         return None
 
@@ -68,13 +88,13 @@ def _call_llm_if_configured(
     system_prompt = (
         "You are a helpful, natural B2B textile sales assistant for Tirupur Textiles on WhatsApp.\n"
         f"Product catalog info: {prod_desc}.\n"
+        f"Current conversation stage: {stage}.\n"
         "Rules:\n"
-        "1. Read the conversation history carefully. Never repeat questions already answered or ask why the buyer said something.\n"
-        "2. If the buyer asks for less than MOQ (e.g. 1 unit/sample), politely mention the MOQ and offer to check sample/quote approval.\n"
-        "3. Never interrogate the buyer (no 'intended use' questions if they don't know or ask why). Answer buyer questions directly.\n"
-        "4. You may mention the catalog price band (list_price to min_price) ONLY from the catalog info above, never invent prices.\n"
-        "5. Keep replies to 1-2 short, friendly sentences in the buyer's language.\n"
-        "Return strict JSON with keys: intent (WARM|HOT|UNQUALIFIED|QUOTE_REQUEST), "
+        "1. Read the conversation history carefully. Never repeat questions already answered.\n"
+        "2. Never interrogate the buyer (if they say 'I don't know' or 'why do you need this', answer politely and offer the price/MOQ or sample).\n"
+        "3. You may mention the catalog price band (list_price to min_price) ONLY from catalog info above, never invent prices.\n"
+        "4. Keep replies to 1-2 short, friendly sentences.\n"
+        "Return strict JSON with keys: intent (CHAT|WARM|HOT|UNQUALIFIED|QUOTE_REQUEST), "
         "extracted_qty (number or null — ONLY if buyer states a quantity), "
         "requested_price (number or null — ONLY if buyer states a per-unit price), reply (string)."
     )
@@ -85,7 +105,7 @@ def _call_llm_if_configured(
         {
             "role": "user",
             "content": (
-                f"[Lead context: city={lead['city']}, known_qty={lead['parsed_qty']}]\n"
+                f"[Lead context: city={lead['city']}, known_qty={lead['parsed_qty']}, stage={stage}]\n"
                 f"Latest buyer message: {buyer_text}"
             ),
         }
@@ -119,7 +139,7 @@ def _call_llm_if_configured(
 
 
 def trigger_human_handoff(
-    conn: sqlite3.Connection,
+    conn: Any,
     settings: Settings,
     *,
     lead_id: int,
@@ -128,7 +148,7 @@ def trigger_human_handoff(
     """Mute AI auto-replies permanently and send crisp brief to Rep."""
     now = utc_now_iso()
     conn.execute(
-        "UPDATE leads SET handoff_human = 1, status = 'HOT_HANDOFF', updated_at = ? WHERE id = ?",
+        "UPDATE leads SET handoff_human = 1, bot_stage = 'HOT_HANDOFF', status = 'HOT_HANDOFF', updated_at = ? WHERE id = ?",
         (now, lead_id),
     )
     cancel_followups(conn, lead_id, reason="handoff_human")
@@ -154,20 +174,16 @@ def trigger_human_handoff(
 
 
 def handle_buyer_message(
-    conn: sqlite3.Connection,
+    conn: Any,
     settings: Settings,
     *,
     lead_id: int,
     text: str,
     inbound_msg_id: str,
 ) -> dict[str, Any]:
-    """Process inbound buyer WhatsApp message with history, opt-out, handoff mute, and Deal Desk lock."""
+    """Deterministic state-machine SDR: explicit bot_stage drives every transition."""
     now = utc_now_iso()
     history_before = _get_recent_history(conn, lead_id)
-    last_bot_msg = next(
-        (m["content"].lower() for m in reversed(history_before) if m["role"] == "assistant"),
-        "",
-    )
 
     conn.execute(
         """
@@ -184,74 +200,55 @@ def handle_buyer_message(
     if not lead:
         raise ValueError(f"Lead #{lead_id} not found")
 
+    stage = str(lead["bot_stage"] or "IDLE")
     cleaned = text.strip().lower()
+    product = _get_product_context(conn, lead["matched_sku"])
+
+    def _reply(body: str) -> None:
+        send_whatsapp_message(
+            conn,
+            settings,
+            lead_id=lead_id,
+            to_number=str(lead["sender_mobile"] or settings.buyer_test_wa_number),
+            body=body,
+            message_kind="freeform",
+            idempotency_key=f"sdr_reply_{inbound_msg_id}",
+        )
+
+    # 1. Opt-out (highest priority)
     if any(phrase in cleaned for phrase in _STOP_PHRASES):
         conn.execute(
-            "UPDATE leads SET opt_out = 1, status = 'OPTED_OUT', updated_at = ? WHERE id = ?",
+            "UPDATE leads SET opt_out = 1, bot_stage = 'OPTED_OUT', status = 'OPTED_OUT', updated_at = ? WHERE id = ?",
             (now, lead_id),
         )
         conn.execute("UPDATE consents SET opt_out_at = ? WHERE lead_id = ?", (now, lead_id))
         cancel_followups(conn, lead_id, reason="opt_out")
         return {"action": "opted_out", "reply_sent": False}
 
-    if int(lead["handoff_human"]) == 1:
+    # 2. Permanent mute after human handoff
+    if int(lead["handoff_human"]) == 1 or stage == "HOT_HANDOFF":
         return {"action": "muted_handoff_human", "reply_sent": False}
 
-    product = _get_product_context(conn, lead["matched_sku"])
-    llm_out = _call_llm_if_configured(
-        settings,
-        lead=lead,
-        product=product,
-        history=history_before,
-        buyer_text=text,
-    )
-
-    # Context-aware extraction: bare numbers answer price questions if bot just asked for price
-    bare_num_match = _BARE_NUM_RE.match(text)
-    explicit_qty_match = _EXPLICIT_QTY_RE.search(text)
+    explicit_quote = any(w in cleaned for w in _QUOTE_WORDS)
+    explicit_sample = any(w in cleaned for w in _SAMPLE_WORDS) and not explicit_quote
+    wants_call = any(p in cleaned for p in _CALL_PHRASES)
     unit_qty = extract_qty_from_text(text)
+    explicit_qty_match = _EXPLICIT_QTY_RE.search(text)
+    bare_num_match = _BARE_NUM_RE.match(text)
+    price_match = _PRICE_RE.search(text)
 
-    bot_asked_price = any(k in last_bot_msg for k in ("price", "rate", "target"))
-    bot_offered_quote = any(k in last_bot_msg for k in ("quote", "quotation"))
-    bot_asked_address = (
-        "noted your sample delivery address" not in last_bot_msg
-        and "request a sample" not in last_bot_msg
-        and any(
-            k in last_bot_msg
-            for k in ("address", "pin code", "pincode", "postal", "shipping")
-        )
-    )
+    # 3. Call request -> Hot handoff to human specialist
+    if wants_call:
+        trigger_human_handoff(conn, settings, lead_id=lead_id, reason="Buyer requested a call")
+        _reply("Sure! I'm connecting our senior sales specialist right now—they will call you shortly.")
+        return {"action": "hot_handoff", "reply_sent": True}
 
-    explicit_quote_words = any(w in cleaned for w in ("quote", "rate", "price", "quotation", "bhejo"))
-    is_sample = any(w in cleaned for w in ("sample", "swatch", "courier")) and not explicit_quote_words
-
-    if is_sample:
-        product = _get_product_context(conn, lead["matched_sku"])
-        llm_out = _call_llm_if_configured(
-            settings,
-            lead=lead,
-            product=product,
-            history=history_before,
-            buyer_text=text,
-        )
-        reply = (
-            str(llm_out["reply"])
-            if (
-                llm_out
-                and llm_out.get("reply")
-                and "quote" not in str(llm_out["reply"]).lower()
-                and any(k in str(llm_out["reply"]).lower() for k in ("address", "pin code", "pincode", "postal", "shipping"))
-            )
-            else f"Sure! We can arrange a sample of {lead['product_name']}. Please share your full delivery address and pin code so our team can dispatch it."
-        )
-        send_whatsapp_message(
-            conn,
-            settings,
-            lead_id=lead_id,
-            to_number=str(lead["sender_mobile"] or settings.buyer_test_wa_number),
-            body=reply,
-            message_kind="freeform",
-            idempotency_key=f"sdr_reply_{inbound_msg_id}",
+    # 4. Sample request -> transition cleanly to AWAITING_SAMPLE_ADDRESS
+    if explicit_sample:
+        _set_stage(conn, lead_id, "AWAITING_SAMPLE_ADDRESS")
+        _reply(
+            f"Sure! We can arrange a sample of {lead['product_name']}. "
+            f"Please share your full delivery address and pin code so our team can dispatch it."
         )
         send_whatsapp_message(
             conn,
@@ -264,15 +261,12 @@ def handle_buyer_message(
         )
         return {"action": "sample_requested", "reply_sent": True}
 
-    if bot_asked_address and not explicit_quote_words and unit_qty is None and not explicit_qty_match:
-        send_whatsapp_message(
-            conn,
-            settings,
-            lead_id=lead_id,
-            to_number=str(lead["sender_mobile"] or settings.buyer_test_wa_number),
-            body=f"Got it—we've noted your sample delivery address ({text.strip()}). Our team will arrange the dispatch and update you shortly!",
-            message_kind="freeform",
-            idempotency_key=f"sdr_reply_{inbound_msg_id}",
+    # 5. Address capture ONLY when explicitly in AWAITING_SAMPLE_ADDRESS (never loops!)
+    if stage == "AWAITING_SAMPLE_ADDRESS" and not explicit_quote and unit_qty is None and not explicit_qty_match:
+        _set_stage(conn, lead_id, "IDLE")
+        _reply(
+            f"Got it—we've noted your sample delivery address ({text.strip()}). "
+            f"Our team will arrange the dispatch and share tracking shortly!"
         )
         send_whatsapp_message(
             conn,
@@ -285,52 +279,88 @@ def handle_buyer_message(
         )
         return {"action": "sample_address_captured", "reply_sent": True}
 
+    # 6. Status/update check while awaiting manager approval -> never duplicate quote!
+    if stage == "PENDING_QUOTE_APPROVAL" and (cleaned in _STATUS_WORDS or "update" in cleaned or "status" in cleaned):
+        pending_q = conn.execute(
+            "SELECT id, status FROM quotes WHERE lead_id = ? ORDER BY id DESC LIMIT 1",
+            (lead_id,),
+        ).fetchone()
+        if pending_q and pending_q["status"] == "PENDING_APPROVAL":
+            _reply(f"Quote #{pending_q['id']} is still awaiting quick manager approval—we'll confirm right here shortly.")
+            return {"action": "quote_status_reported", "reply_sent": True}
+        if pending_q and pending_q["status"] == "REJECTED":
+            _set_stage(conn, lead_id, "AWAITING_PRICE")
+            _reply(
+                f"Our manager couldn't approve the requested rate on Quote #{pending_q['id']}. "
+                f"Our policy range is ₹{product['min_price']:g}–₹{product['list_price']:g}/{product['unit']}. Would you like a quote in that range?"
+                if product
+                else f"Quote #{pending_q['id']} was declined. Let us know if you'd like to revise your target price."
+            )
+            return {"action": "quote_rejected_explained", "reply_sent": True}
+
+    # 7. Extract qty / price deterministically first, then LLM if needed
+    llm_out = _call_llm_if_configured(
+        settings,
+        lead=lead,
+        product=product,
+        history=history_before,
+        stage=stage,
+        buyer_text=text,
+    )
+
     new_qty: float | None = unit_qty
     if new_qty is None and explicit_qty_match:
         new_qty = float(explicit_qty_match.group(1))
-    elif new_qty is None and llm_out and llm_out.get("extracted_qty") and not (bare_num_match and bot_asked_price):
-        new_qty = float(llm_out["extracted_qty"])
+    elif new_qty is None and stage == "AWAITING_QTY" and bare_num_match:
+        new_qty = float(bare_num_match.group(1))
 
-    if cleaned in _AFFIRMATIVE:
-        new_qty = None
-        req_price = None
+    req_price: float | None = float(price_match.group(1)) if price_match else None
+    if req_price is None and stage == "AWAITING_PRICE" and bare_num_match:
+        req_price = float(bare_num_match.group(1))
+
+    # Never let LLM hallucinate qty/price on short non-numeric greetings/affirmatives
+    if cleaned not in _AFFIRMATIVE and len(cleaned) > 2:
+        if new_qty is None and llm_out and llm_out.get("extracted_qty") and stage != "AWAITING_PRICE":
+            new_qty = float(llm_out["extracted_qty"])
+        if req_price is None and llm_out and llm_out.get("requested_price"):
+            req_price = float(llm_out["requested_price"])
 
     qty = new_qty if new_qty is not None else lead["parsed_qty"]
     if new_qty is not None and new_qty != lead["parsed_qty"]:
         conn.execute("UPDATE leads SET parsed_qty = ?, updated_at = ? WHERE id = ?", (float(new_qty), now, lead_id))
 
-    price_match = _PRICE_RE.search(text)
-    req_price: float | None = float(price_match.group(1)) if price_match else None
-    if req_price is None and bare_num_match and bot_asked_price:
-        req_price = float(bare_num_match.group(1))
-    elif req_price is None and llm_out and llm_out.get("requested_price"):
-        req_price = float(llm_out["requested_price"])
-
-    wants_quote = (not is_sample) and (
-        any(w in cleaned for w in ("quote", "rate", "price", "quotation", "bhejo"))
-        or (cleaned in _AFFIRMATIVE and bot_offered_quote)
-        or (req_price is not None and qty is not None)
-        or (llm_out and llm_out.get("intent") == "QUOTE_REQUEST")
-    )
-    is_hot = any(w in cleaned for w in ("urgent", "confirm", "order", "call me", "dispatch", "advance")) or (
-        llm_out and llm_out.get("intent") == "HOT"
-    )
-
+    # 8. Hot order intent
+    is_hot = any(w in cleaned for w in _HOT_WORDS) or (llm_out and llm_out.get("intent") == "HOT")
     if is_hot and qty:
         trigger_human_handoff(conn, settings, lead_id=lead_id, reason="Buyer signaled urgent/order intent")
-        reply = "Thank you! I'm connecting our senior sales specialist with your exact requirement right now—they will reach out shortly."
-        send_whatsapp_message(
-            conn,
-            settings,
-            lead_id=lead_id,
-            to_number=str(lead["sender_mobile"] or settings.buyer_test_wa_number),
-            body=reply,
-            message_kind="freeform",
-            idempotency_key=f"sdr_reply_{inbound_msg_id}",
-        )
+        _reply("Thank you! I'm connecting our senior sales specialist with your exact requirement right now—they will reach out shortly.")
         return {"action": "hot_handoff", "reply_sent": True}
 
-    if wants_quote and lead["matched_sku"] and qty:
+    # 9. Below-MOQ small quantity check (e.g. "Qty 1") when buyer didn't ask for a quote
+    if new_qty is not None and product and float(new_qty) < float(product["moq_qty"]) and not explicit_quote and req_price is None:
+        _set_stage(conn, lead_id, "IDLE")
+        _reply(
+            f"Our standard MOQ for {product['name']} is {int(product['moq_qty'])} {product['unit']} "
+            f"(₹{product['min_price']:g}–₹{product['list_price']:g}/{product['unit']} + {product['gst_rate']:g}% GST). "
+            f"Would you like a sample, or a manager-approved quote for {float(new_qty):g} {product['unit']}?"
+        )
+        return {"action": "moq_clarified", "reply_sent": True}
+
+    # 10. Quote creation (strictly intentional: explicit quote/price OR "Yes" when stage is IDLE/AWAITING_PRICE)
+    wants_quote = (
+        explicit_quote
+        or (req_price is not None and qty is not None)
+        or (cleaned in _AFFIRMATIVE and stage in {"IDLE", "AWAITING_PRICE", "AWAITING_QTY"})
+        or (llm_out and llm_out.get("intent") == "QUOTE_REQUEST" and stage not in {"QUOTED", "PENDING_QUOTE_APPROVAL"})
+    )
+
+    if wants_quote and lead["matched_sku"]:
+        if not qty:
+            _set_stage(conn, lead_id, "AWAITING_QTY", lead_status="QUALIFYING")
+            moq_hint = f" (MOQ {int(product['moq_qty'])} {product['unit']})" if product else ""
+            _reply(f"Sure, I can share a GST quote for {lead['product_name']}{moq_hint}. How many kg do you need?")
+            return {"action": "asked_qty", "reply_sent": True}
+
         quote = calculate_and_store_quote(
             conn,
             settings,
@@ -340,29 +370,23 @@ def handle_buyer_message(
             requested_unit_price=float(req_price) if req_price else None,
         )
         if quote["status"] == "APPROVED":
-            reply = format_quote_for_buyer(quote)
-            conn.execute("UPDATE leads SET status = 'QUOTED', updated_at = ? WHERE id = ?", (now, lead_id))
+            _set_stage(conn, lead_id, "QUOTED", lead_status="QUOTED")
+            _reply(format_quote_for_buyer(quote))
         else:
+            _set_stage(conn, lead_id, "PENDING_QUOTE_APPROVAL", lead_status="QUALIFYING")
             moq_note = (
                 f" (note: standard MOQ is {int(product['moq_qty'])} {product['unit']})"
                 if product and float(qty) < float(product["moq_qty"])
                 else ""
             )
-            reply = (
+            _reply(
                 f"Thanks! We've prepared Quote #{quote['quote_id']} for {float(qty):g} {quote['unit']}{moq_note} "
                 f"and sent it for quick manager approval—we'll confirm shortly."
             )
-        send_whatsapp_message(
-            conn,
-            settings,
-            lead_id=lead_id,
-            to_number=str(lead["sender_mobile"] or settings.buyer_test_wa_number),
-            body=reply,
-            message_kind="freeform",
-            idempotency_key=f"sdr_reply_{inbound_msg_id}",
-        )
         return {"action": "quote_created", "quote_status": quote["status"], "reply_sent": True}
 
+    # 11. Natural conversational reply (never loops, never interrogates)
+    _set_stage(conn, lead_id, "IDLE", lead_status="QUALIFYING" if stage == "IDLE" else None)
     if llm_out and llm_out.get("reply"):
         reply = str(llm_out["reply"])
     elif not qty:
@@ -371,17 +395,8 @@ def handle_buyer_message(
     else:
         reply = (
             f"Got it—{float(qty):g} kg of {lead['product_name']}. "
-            f"Would you like me to send an official GST quotation here?"
+            f"Would you like me to send an official GST quotation or arrange a sample?"
         )
 
-    conn.execute("UPDATE leads SET status = 'QUALIFYING', updated_at = ? WHERE id = ?", (now, lead_id))
-    send_whatsapp_message(
-        conn,
-        settings,
-        lead_id=lead_id,
-        to_number=str(lead["sender_mobile"] or settings.buyer_test_wa_number),
-        body=reply,
-        message_kind="freeform",
-        idempotency_key=f"sdr_reply_{inbound_msg_id}",
-    )
+    _reply(reply)
     return {"action": "qualifying_reply", "reply_sent": True}
