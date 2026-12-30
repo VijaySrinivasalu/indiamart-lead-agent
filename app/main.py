@@ -746,6 +746,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                 )
                     for msg in val.get("messages", []):
                         mtype = msg.get("type")
+                        msg_id = str(msg.get("id", ""))
+                        sender = str(msg.get("from", ""))
+                        if msg_id:
+                            dup = conn.execute(
+                                "SELECT 1 FROM messages WHERE idempotency_key = ? LIMIT 1",
+                                (f"in_{msg_id}",),
+                            ).fetchone()
+                            if dup:
+                                continue
+
                         msg_text = ""
                         if mtype == "text":
                             msg_text = str(msg.get("text", {}).get("body", ""))
@@ -754,14 +764,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             msg_text = str(btn.get("title", ""))
                         elif mtype == "button":
                             msg_text = str(msg.get("button", {}).get("text", ""))
+                        elif mtype == "location":
+                            loc = msg.get("location", {})
+                            addr = loc.get("address") or loc.get("name") or f"{loc.get('latitude')},{loc.get('longitude')}"
+                            msg_text = f"Location pin: {addr}"
+                        elif mtype in {"audio", "image", "document", "video"}:
+                            msg_text = f"[{mtype} attachment]"
                         if not msg_text:
                             continue
                         res = _handle_inbound_whatsapp(
                             conn,
                             cfg,
-                            sender=str(msg.get("from", "")),
+                            sender=sender,
                             text=msg_text,
-                            message_id=str(msg.get("id", "")),
+                            message_id=msg_id,
                             context_wamid=str(msg.get("context", {}).get("id", "")),
                         )
                         results.append(res)

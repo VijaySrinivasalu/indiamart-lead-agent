@@ -257,3 +257,84 @@ def test_multi_product_switch_out_of_catalog_and_interactive_button(tmp_path: Pa
         reply = _last_bot_reply(cfg.db_path, lid)
         assert "Stainless Steel Tumbler 350ml" in reply
         assert "100 Piece" in reply
+
+
+def test_postmortem_edge_cases_catalog_negotiation_emoji_media_and_dedupe(tmp_path: Path) -> None:
+    """Covers: catalog, emoji, audio attachment, duplicate webhook, price objection -> bare price, and dispatch handoff."""
+    client, cfg = _make_client(tmp_path, use_live_llm=False)
+    with client:
+        r = client.post(
+            "/indiamart/webhook",
+            json={
+                "UNIQUE_QUERY_ID": "EVAL-PM-1",
+                "QUERY_TYPE": "W",
+                "SENDER_MOBILE": "9800055566",
+                "SENDER_STATE": "Tamil Nadu",
+                "QUERY_PRODUCT_NAME": "30s Combed Cotton Yarn",
+                "QUERY_MESSAGE": "Need 300 kg",
+            },
+        ).json()
+        lid = r["lead_id"]
+
+        # 1. Emoji-only reply -> clean prompt, never repeats 300 kg
+        emo = client.post(
+            "/whatsapp/simulate-inbound",
+            json={"sender": "919800055566", "text": "👍", "message_id": "pm-1"},
+        ).json()
+        assert emo["action"] == "non_text_prompted"
+        assert "300 kg" not in _last_bot_reply(cfg.db_path, lid)
+
+        # 2. Catalog request
+        cat = client.post(
+            "/whatsapp/simulate-inbound",
+            json={"sender": "919800055566", "text": "send catalog", "message_id": "pm-2"},
+        ).json()
+        assert cat["action"] == "catalog_shared"
+        assert "30s Combed Cotton Yarn" in _last_bot_reply(cfg.db_path, lid)
+
+        # 3. Audio attachment + duplicate Meta retry
+        aud_payload = {
+            "entry": [
+                {
+                    "changes": [
+                        {
+                            "value": {
+                                "messages": [
+                                    {"from": "919800055566", "id": "wamid.aud.1", "type": "audio", "audio": {"id": "a1"}}
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ]
+        }
+        a1 = client.post("/whatsapp/webhook", json=aud_payload).json()
+        a2 = client.post("/whatsapp/webhook", json=aud_payload).json()
+        assert a1["processed"] == 1
+        assert a1["results"][0]["action"] == "attachment_acknowledged"
+        assert a2["processed"] == 0  # duplicate Meta delivery skipped
+
+        # 4. Price objection ("too high") -> AWAITING_PRICE -> bare "260" creates PENDING_APPROVAL quote
+        neg = client.post(
+            "/whatsapp/simulate-inbound",
+            json={"sender": "919800055566", "text": "price is too high", "message_id": "pm-3"},
+        ).json()
+        assert neg["action"] == "asked_target_price"
+        q_neg = client.post(
+            "/whatsapp/simulate-inbound",
+            json={"sender": "919800055566", "text": "260", "message_id": "pm-4"},
+        ).json()
+        assert q_neg["action"] == "quote_created"
+        assert q_neg["quote_status"] == "PENDING_APPROVAL"
+
+        # 5. Standard quote -> "send bank details" -> HOT_HANDOFF
+        q_std = client.post(
+            "/whatsapp/simulate-inbound",
+            json={"sender": "919800055566", "text": "send quote", "message_id": "pm-5"},
+        ).json()
+        assert q_std["quote_status"] == "APPROVED"
+        disp = client.post(
+            "/whatsapp/simulate-inbound",
+            json={"sender": "919800055566", "text": "ok send bank details", "message_id": "pm-6"},
+        ).json()
+        assert disp["action"] == "hot_handoff"

@@ -21,7 +21,13 @@ _PRICE_RE = re.compile(r"(?:rs\.?|inr|₹|@)\s*(\d+(?:\.\d+)?)", re.I)
 _EXPLICIT_QTY_RE = re.compile(r"(?:qty|quantity)\s*[:\-]?\s*(\d+(?:\.\d+)?)", re.I)
 _BARE_NUM_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*$")
 _AFFIRMATIVE = {"yes", "hi, yes", "hi yes", "y", "yeah", "yup", "haan", "ha", "ok", "okay", "sure", "please", "send"}
-_OUT_OF_CATALOG_RE = re.compile(r"(?:this is for|looking for|need|want|order for|enquiry for)\s+([a-z][a-z\s]{2,25})", re.I)
+_OUT_OF_CATALOG_RE = re.compile(
+    r"(?:this is for|looking for|need|want|order for|enquiry for|do you sell|do you have)\s+([a-z][a-z\s]{2,25})",
+    re.I,
+)
+_DISCOUNT_WORDS = ("too high", "expensive", "costly", "discount", "reduce", "kam karo", "less price", "negotiate")
+_CATALOG_WORDS = ("catalog", "catalogue", "price list", "what do you sell", "what products", "all products", "items list")
+_DISPATCH_WORDS = ("proceed", "bank details", "payment link", "book order", "confirm dispatch", "place order")
 _STATUS_WORDS = {"update", "status", "any update", "update?", "status?", "news", "any news?"}
 _CALL_PHRASES = ("quick call", "call me", "callback", "call back", "phone call", "speak to")
 _QUOTE_WORDS = ("quote", "rate", "price", "quotation", "bhejo", "cost", "pricing")
@@ -287,6 +293,34 @@ def handle_buyer_message(
         _set_stage(conn, lead_id, "IDLE")
         _reply("You're welcome! Let us know whenever you'd like to confirm dispatch or need anything else.")
         return {"action": "closing_reply", "reply_sent": True}
+
+    # 5c. Non-text attachment or emoji-only / punctuation-only message
+    if cleaned in {"[audio attachment]", "[image attachment]", "[document attachment]", "[video attachment]"}:
+        _reply(f"Got your {cleaned.strip('[]')}! Could you type a quick 1-line note (product/quantity) or reply 'call me' to speak with our team?")
+        return {"action": "attachment_acknowledged", "reply_sent": True}
+    if not re.search(r"[a-z0-9]", cleaned):
+        _reply("Let me know if you'd like a GST quote, a sample, or a quick call with our team!")
+        return {"action": "non_text_prompted", "reply_sent": True}
+
+    # 5d. Catalog / product list request
+    if any(w in cleaned for w in _CATALOG_WORDS):
+        rows = conn.execute("SELECT name, moq_qty, unit, min_price, list_price FROM products WHERE active = 1 ORDER BY sku").fetchall()
+        lines = [f"- {r['name']} (MOQ {r['moq_qty']:g} {r['unit']}, ₹{r['min_price']:g}–₹{r['list_price']:g}/{r['unit']})" for r in rows[:8]]
+        _reply("Here is our current catalog:\n" + "\n".join(lines) + "\nReply with any product & quantity for an instant GST quote.")
+        return {"action": "catalog_shared", "reply_sent": True}
+
+    # 5e. Dispatch / payment / order confirmation after quote
+    if stage == "QUOTED" and any(w in cleaned for w in _DISPATCH_WORDS):
+        trigger_human_handoff(conn, settings, lead_id=lead_id, reason="Buyer ready to proceed / requested dispatch or payment")
+        _reply("Great! Connecting our sales specialist right now with bank/dispatch details to finalize your order.")
+        return {"action": "hot_handoff", "reply_sent": True}
+
+    # 5f. Negotiation / price objection -> ask target price cleanly
+    if any(w in cleaned for w in _DISCOUNT_WORDS) and not price_match:
+        _set_stage(conn, lead_id, "AWAITING_PRICE")
+        unit_lbl = product["unit"] if product else "unit"
+        _reply(f"We can check a special rate with our manager—what target price per {unit_lbl} works for you?")
+        return {"action": "asked_target_price", "reply_sent": True}
 
     # 6. Status/update check while awaiting manager approval -> never duplicate quote!
     if stage == "PENDING_QUOTE_APPROVAL" and (cleaned in _STATUS_WORDS or "update" in cleaned or "status" in cleaned):
