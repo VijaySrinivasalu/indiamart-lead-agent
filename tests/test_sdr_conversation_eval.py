@@ -162,3 +162,90 @@ def test_quick_call_and_below_moq_qty_1(tmp_path: Path) -> None:
             json={"sender": "919800033344", "text": "quick call please", "message_id": "m2"},
         ).json()
         assert r_call["action"] == "hot_handoff"
+
+
+def test_multi_product_switch_out_of_catalog_and_interactive_button(tmp_path: Path) -> None:
+    """Covers: out-of-catalog 'candles' rejection, adding Stainless Steel Tumbler (Piece), switching SKU, and button tap."""
+    client, cfg = _make_client(tmp_path, use_live_llm=False)
+    with client:
+        # 1. Add a non-textile SKU in Piece unit (like Liviya International example)
+        client.post(
+            "/products",
+            json={
+                "sku": "SS-TUMBLER-350",
+                "name": "Stainless Steel Tumbler 350ml",
+                "synonyms": ["stainless steel tumbler", "stanley lookalike", "tumbler 350ml"],
+                "moq_qty": 50,
+                "unit": "Piece",
+                "min_price": 280,
+                "list_price": 320,
+                "gst_rate": 18,
+            },
+        )
+
+        r = client.post(
+            "/indiamart/webhook",
+            json={
+                "UNIQUE_QUERY_ID": "EVAL-MULTI-1",
+                "QUERY_TYPE": "W",
+                "SENDER_NAME": "VIJAY",
+                "SENDER_MOBILE": "9800044455",
+                "SENDER_CITY": "Bengaluru",
+                "SENDER_STATE": "Karnataka",
+                "QUERY_PRODUCT_NAME": "40s Combed Cotton Yarn",
+                "QUERY_MESSAGE": "Need 250 kg",
+            },
+        ).json()
+        lid = r["lead_id"]
+
+        # Opener uses structured Liviya-style format with Enquiry Details & STOP notice
+        opener = _last_bot_reply(cfg.db_path, lid)
+        assert "Enquiry Details:" in opener
+        assert 'type "STOP"' in opener
+
+        # 2. Asking for 'candles' (not in catalog) must NOT repeat 40s Combed Cotton Yarn
+        ooc = client.post(
+            "/whatsapp/simulate-inbound",
+            json={"sender": "919800044455", "text": "This is for candles i need 120", "message_id": "o1"},
+        ).json()
+        assert ooc["action"] == "out_of_catalog_clarified"
+        assert "candles" in _last_bot_reply(cfg.db_path, lid).lower()
+
+        # 3. Switching to Stainless Steel Tumbler + tapping 'What's best price?' interactive button
+        wh = client.post(
+            "/whatsapp/webhook",
+            json={
+                "entry": [
+                    {
+                        "changes": [
+                            {
+                                "value": {
+                                    "messages": [
+                                        {
+                                            "from": "919800044455",
+                                            "id": "btn-1",
+                                            "type": "interactive",
+                                            "interactive": {
+                                                "type": "button_reply",
+                                                "button_reply": {"id": "qr_1", "title": "What's best price?"},
+                                            },
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                ]
+            },
+        ).json()
+        assert wh["results"][0]["action"] == "quote_created"
+
+        # Now switch SKU mid-chat to Stainless Steel Tumbler 100 Piece
+        sw = client.post(
+            "/whatsapp/simulate-inbound",
+            json={"sender": "919800044455", "text": "Quote for 100 Piece Stainless Steel Tumbler", "message_id": "sw1"},
+        ).json()
+        assert sw["action"] == "quote_created"
+        reply = _last_bot_reply(cfg.db_path, lid)
+        assert "Stainless Steel Tumbler 350ml" in reply
+        assert "100 Piece" in reply

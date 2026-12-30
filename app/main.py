@@ -745,13 +745,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                     ),
                                 )
                     for msg in val.get("messages", []):
-                        if msg.get("type") != "text":
+                        mtype = msg.get("type")
+                        msg_text = ""
+                        if mtype == "text":
+                            msg_text = str(msg.get("text", {}).get("body", ""))
+                        elif mtype == "interactive":
+                            btn = msg.get("interactive", {}).get("button_reply") or msg.get("interactive", {}).get("list_reply") or {}
+                            msg_text = str(btn.get("title", ""))
+                        elif mtype == "button":
+                            msg_text = str(msg.get("button", {}).get("text", ""))
+                        if not msg_text:
                             continue
                         res = _handle_inbound_whatsapp(
                             conn,
                             cfg,
                             sender=str(msg.get("from", "")),
-                            text=str(msg.get("text", {}).get("body", "")),
+                            text=msg_text,
                             message_id=str(msg.get("id", "")),
                             context_wamid=str(msg.get("context", {}).get("id", "")),
                         )

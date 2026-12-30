@@ -12,6 +12,7 @@ from app.db import utc_now_iso
 from app.deal_desk import calculate_and_store_quote, format_quote_for_buyer
 from app.followup import cancel_followups
 from app.intake.normalizer import extract_qty_from_text
+from app.rules import match_product
 from app.whatsapp import send_whatsapp_message
 
 
@@ -19,7 +20,8 @@ _STOP_PHRASES = {"stop", "unsubscribe", "not interested", "wrong number", "dont 
 _PRICE_RE = re.compile(r"(?:rs\.?|inr|₹|@)\s*(\d+(?:\.\d+)?)", re.I)
 _EXPLICIT_QTY_RE = re.compile(r"(?:qty|quantity)\s*[:\-]?\s*(\d+(?:\.\d+)?)", re.I)
 _BARE_NUM_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*$")
-_AFFIRMATIVE = {"yes", "y", "yeah", "yup", "haan", "ha", "ok", "okay", "sure", "please", "send"}
+_AFFIRMATIVE = {"yes", "hi, yes", "hi yes", "y", "yeah", "yup", "haan", "ha", "ok", "okay", "sure", "please", "send"}
+_OUT_OF_CATALOG_RE = re.compile(r"(?:this is for|looking for|need|want|order for|enquiry for)\s+([a-z][a-z\s]{2,25})", re.I)
 _STATUS_WORDS = {"update", "status", "any update", "update?", "status?", "news", "any news?"}
 _CALL_PHRASES = ("quick call", "call me", "callback", "call back", "phone call", "speak to")
 _QUOTE_WORDS = ("quote", "rate", "price", "quotation", "bhejo", "cost", "pricing")
@@ -86,7 +88,7 @@ def _call_llm_if_configured(
     )
 
     system_prompt = (
-        "You are a helpful, natural B2B textile sales assistant for Tirupur Textiles on WhatsApp.\n"
+        f"You are a helpful, natural B2B sales assistant for {settings.company_name} on WhatsApp.\n"
         f"Product catalog info: {prod_desc}.\n"
         f"Current conversation stage: {stage}.\n"
         "Rules:\n"
@@ -298,7 +300,33 @@ def handle_buyer_message(
             )
             return {"action": "quote_rejected_explained", "reply_sent": True}
 
-    # 7. Extract qty / price deterministically first, then LLM if needed
+    # 7. Check if buyer named a different product mid-conversation (multi-SKU switch or out-of-catalog)
+    switched_sku, _sw_moq, _sw_score = match_product(conn, text)
+    if switched_sku and switched_sku != lead["matched_sku"]:
+        new_prod = _get_product_context(conn, switched_sku)
+        if new_prod:
+            conn.execute(
+                "UPDATE leads SET matched_sku = ?, product_name = ?, parsed_qty = ?, bot_stage = 'IDLE', updated_at = ? WHERE id = ?",
+                (switched_sku, new_prod["name"], unit_qty, now, lead_id),
+            )
+            lead = conn.execute("SELECT * FROM leads WHERE id = ?", (lead_id,)).fetchone()
+            product = new_prod
+            stage = "IDLE"
+    elif not switched_sku and not explicit_quote and not bare_num_match and cleaned not in _AFFIRMATIVE:
+        ooc_match = _OUT_OF_CATALOG_RE.search(text)
+        if ooc_match:
+            candidate_phrase = ooc_match.group(1).strip()
+            ignore_phrases = {"sample", "more", "one more", "order", "quote", "quotation", "delivery", "dispatch", "this", "that"}
+            if candidate_phrase.lower() not in ignore_phrases and not any(w in candidate_phrase.lower() for w in ("quote", "sample", "order", "call")):
+                active_names = [str(r["name"]) for r in conn.execute("SELECT name FROM products WHERE active = 1 LIMIT 5").fetchall()]
+                _set_stage(conn, lead_id, "IDLE")
+                _reply(
+                    f"We currently supply {', '.join(active_names)} and don't have '{candidate_phrase}' in our catalog yet. "
+                    f"Would you like me to connect you with our team or quote one of our listed items?"
+                )
+                return {"action": "out_of_catalog_clarified", "reply_sent": True}
+
+    # 8. Extract qty / price deterministically first, then LLM if needed
     llm_out = _call_llm_if_configured(
         settings,
         lead=lead,
@@ -354,11 +382,12 @@ def handle_buyer_message(
         or (llm_out and llm_out.get("intent") == "QUOTE_REQUEST" and stage not in {"QUOTED", "PENDING_QUOTE_APPROVAL"})
     )
 
+    unit_label = product["unit"] if product else "units"
     if wants_quote and lead["matched_sku"]:
         if not qty:
             _set_stage(conn, lead_id, "AWAITING_QTY", lead_status="QUALIFYING")
-            moq_hint = f" (MOQ {int(product['moq_qty'])} {product['unit']})" if product else ""
-            _reply(f"Sure, I can share a GST quote for {lead['product_name']}{moq_hint}. How many kg do you need?")
+            moq_hint = f" (MOQ {int(product['moq_qty'])} {unit_label})" if product else ""
+            _reply(f"Sure, I can share a GST quote for {lead['product_name']}{moq_hint}. How many {unit_label} do you need?")
             return {"action": "asked_qty", "reply_sent": True}
 
         quote = calculate_and_store_quote(
@@ -390,11 +419,11 @@ def handle_buyer_message(
     if llm_out and llm_out.get("reply"):
         reply = str(llm_out["reply"])
     elif not qty:
-        moq_hint = f" (MOQ {int(product['moq_qty'])} {product['unit']})" if product else ""
-        reply = f"Sure, we have {lead['product_name']} ready in stock{moq_hint}. How many kg do you need?"
+        moq_hint = f" (MOQ {int(product['moq_qty'])} {unit_label})" if product else ""
+        reply = f"Sure, we have {lead['product_name']} ready in stock{moq_hint}. How many {unit_label} do you need?"
     else:
         reply = (
-            f"Got it—{float(qty):g} kg of {lead['product_name']}. "
+            f"Got it—{float(qty):g} {unit_label} of {lead['product_name']}. "
             f"Would you like me to send an official GST quotation or arrange a sample?"
         )
 

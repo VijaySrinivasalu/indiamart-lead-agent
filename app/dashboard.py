@@ -243,6 +243,7 @@ def render_dashboard_html(conn: sqlite3.Connection, settings: Settings) -> str:
     <input id="p_name" placeholder="Product Name" required style="padding:6px 8px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#fff;" />
     <input id="p_syn" placeholder="Keywords (comma separated)" required style="padding:6px 8px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#fff;min-width:200px;" />
     <input id="p_moq" type="number" placeholder="MOQ" value="100" required style="width:70px;padding:6px 8px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#fff;" />
+    <input id="p_unit" placeholder="Unit (kg/Piece)" value="kg" required style="width:90px;padding:6px 8px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#fff;" />
     <input id="p_min" type="number" placeholder="Min ₹" required style="width:80px;padding:6px 8px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#fff;" />
     <input id="p_list" type="number" placeholder="List ₹" required style="width:80px;padding:6px 8px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#fff;" />
     <button class="btn btn-ok" type="submit">Add / Update SKU</button>
@@ -295,6 +296,7 @@ def render_dashboard_html(conn: sqlite3.Connection, settings: Settings) -> str:
         name: document.getElementById('p_name').value,
         synonyms: document.getElementById('p_syn').value.split(','),
         moq_qty: parseFloat(document.getElementById('p_moq').value),
+        unit: document.getElementById('p_unit').value || 'kg',
         min_price: parseFloat(document.getElementById('p_min').value),
         list_price: parseFloat(document.getElementById('p_list').value)
       }};

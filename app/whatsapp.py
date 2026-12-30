@@ -37,6 +37,7 @@ def send_whatsapp_message(
     body: str,
     message_kind: str,  # 'template_opener' | 'freeform' | 'rep_alert'
     idempotency_key: str,
+    quick_replies: list[str] | None = None,
 ) -> dict[str, Any]:
     """Send (or dry-run log) a WhatsApp message with strict idempotency."""
     existing = conn.execute(
@@ -77,12 +78,32 @@ def send_whatsapp_message(
         "Authorization": f"Bearer {settings.meta_wa_token}",
         "Content-Type": "application/json",
     }
-    payload = {
-        "messaging_product": "whatsapp",
-        "to": phone,
-        "type": "text",
-        "text": {"body": body},
-    }
+    if quick_replies:
+        payload = {
+            "messaging_product": "whatsapp",
+            "to": phone,
+            "type": "interactive",
+            "interactive": {
+                "type": "button",
+                "body": {"text": body[:1024]},
+                "action": {
+                    "buttons": [
+                        {
+                            "type": "reply",
+                            "reply": {"id": f"qr_{idx}", "title": title[:20]},
+                        }
+                        for idx, title in enumerate(quick_replies[:3])
+                    ]
+                },
+            },
+        }
+    else:
+        payload = {
+            "messaging_product": "whatsapp",
+            "to": phone,
+            "type": "text",
+            "text": {"body": body},
+        }
 
     status = "SENT"
     error_code = ""
@@ -145,20 +166,37 @@ def send_template_opener(
     settings: Settings,
     *,
     lead_row: sqlite3.Row,
-    company_display: str = "Tirupur Textiles",
+    company_display: str | None = None,
 ) -> dict[str, Any]:
-    """Send the contextual first-response opener and record first_response_at."""
+    """Send high-converting structured enquiry opener with trust signals and quick-reply buttons."""
     lead_id = int(lead_row["id"])
     name = lead_row["sender_name"] or "Sir/Madam"
-    product = lead_row["product_name"] or "your textile requirement"
-    city = f" for delivery to {lead_row['city']}" if lead_row["city"] else ""
-    qty_part = f" (qty ~{int(lead_row['parsed_qty'])} kg)" if lead_row["parsed_qty"] else ""
+    product = lead_row["product_name"] or "your requirement"
+    company = company_display or settings.company_name
+    location = lead_row["city"] or lead_row["state"] or "India"
 
-    body = (
-        f"Namaste {name}, this is {company_display}. "
-        f"We received your IndiaMART enquiry for {product}{qty_part}{city}. "
-        f"Stock is available—would you like the price/quote right here on WhatsApp or a quick call?"
-    )
+    unit = "units"
+    if lead_row["matched_sku"]:
+        p_row = conn.execute("SELECT unit FROM products WHERE sku = ?", (lead_row["matched_sku"],)).fetchone()
+        if p_row:
+            unit = str(p_row["unit"])
+    qty_str = f"{lead_row['parsed_qty']:g} {unit}" if lead_row["parsed_qty"] else "To be confirmed"
+
+    lines = [
+        f"Hi {name},",
+        f"We received your enquiry on IndiaMART for *{product}*.",
+        f"Enquiry Details: Location: {location} | Quantity: {qty_str}",
+    ]
+    if settings.company_catalog_url:
+        lines.append(f"Catalog: {settings.company_catalog_url}")
+    supplier_line = f"Supplier: {company} ({settings.company_city})"
+    if settings.company_gst:
+        supplier_line += f" | GST {settings.company_gst}"
+    lines.append(supplier_line)
+    if settings.company_trust_badge:
+        lines.append(settings.company_trust_badge)
+    lines.append('To stop receiving messages, type "STOP".')
+    body = "\n".join(lines)
 
     res = send_whatsapp_message(
         conn,
@@ -168,6 +206,7 @@ def send_template_opener(
         body=body,
         message_kind="template_opener",
         idempotency_key=f"opener_lead_{lead_id}",
+        quick_replies=["Hi, Yes", "What's best price?"],
     )
 
     if res["status"] in {"SENT", "SIMULATED_SENT"} and not lead_row["first_response_at"]:

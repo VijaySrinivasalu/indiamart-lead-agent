@@ -43,6 +43,11 @@ class Settings:
     dashboard_password: str = os.getenv("DASHBOARD_PASSWORD", "")
     meta_app_secret: str = os.getenv("META_APP_SECRET", "")
     meta_wa_verify_token: str = os.getenv("META_WA_VERIFY_TOKEN", "")
+    company_name: str = os.getenv("COMPANY_NAME", "Tirupur Textiles")
+    company_city: str = os.getenv("COMPANY_CITY", "Tirupur")
+    company_gst: str = os.getenv("COMPANY_GST", "")
+    company_catalog_url: str = os.getenv("COMPANY_CATALOG_URL", "")
+    company_trust_badge: str = os.getenv("COMPANY_TRUST_BADGE", "GST Verified ✅ | IndiaMART Verified Supplier")
 
 
 # Pilot Tirupur textile/yarn catalog & deterministic rules (editable without touching prompts)

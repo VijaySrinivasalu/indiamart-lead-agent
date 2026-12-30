@@ -9,7 +9,7 @@ VALID_QUERY_TYPES = {"W", "B", "P", "BIZ", "WA"}
 
 _QTY_RE = re.compile(
     r"(?:qty|quantity|require(?:ment)?|need|order|chahiye|chahie|lagbhag|approx)?\s*[:\-]?\s*"
-    r"(\d+(?:\.\d+)?)\s*(kg|kgs|kilogram|ton|tons|mt|pcs|pieces|mtr|meter|meters|rolls?|bags?)\b",
+    r"(\d+(?:\.\d+)?)\s*(kg|kgs|kilogram|ton|tons|mt|pcs|piece|pieces|unit|units|set|sets|box|boxes|mtr|meter|meters|rolls?|bags?)\b",
     re.IGNORECASE,
 )
 
