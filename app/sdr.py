@@ -213,9 +213,50 @@ def handle_buyer_message(
 
     bot_asked_price = any(k in last_bot_msg for k in ("price", "rate", "target"))
     bot_offered_quote = any(k in last_bot_msg for k in ("quote", "quotation"))
-    bot_asked_address = any(k in last_bot_msg for k in ("address", "pin code", "pincode", "postal", "shipping", "sample"))
+    bot_asked_address = any(k in last_bot_msg for k in ("address", "pin code", "pincode", "postal", "shipping"))
 
     explicit_quote_words = any(w in cleaned for w in ("quote", "rate", "price", "quotation", "bhejo"))
+    is_sample = any(w in cleaned for w in ("sample", "swatch", "courier")) and not explicit_quote_words
+
+    if is_sample:
+        product = _get_product_context(conn, lead["matched_sku"])
+        llm_out = _call_llm_if_configured(
+            settings,
+            lead=lead,
+            product=product,
+            history=history_before,
+            buyer_text=text,
+        )
+        reply = (
+            str(llm_out["reply"])
+            if (
+                llm_out
+                and llm_out.get("reply")
+                and "quote" not in str(llm_out["reply"]).lower()
+                and any(k in str(llm_out["reply"]).lower() for k in ("address", "pin code", "pincode", "postal", "shipping"))
+            )
+            else f"Sure! We can arrange a sample of {lead['product_name']}. Please share your full delivery address and pin code so our team can dispatch it."
+        )
+        send_whatsapp_message(
+            conn,
+            settings,
+            lead_id=lead_id,
+            to_number=str(lead["sender_mobile"] or settings.buyer_test_wa_number),
+            body=reply,
+            message_kind="freeform",
+            idempotency_key=f"sdr_reply_{inbound_msg_id}",
+        )
+        send_whatsapp_message(
+            conn,
+            settings,
+            lead_id=lead_id,
+            to_number=settings.rep_wa_number or "910000000001",
+            body=f"[Sample Request] Lead #{lead_id} ({lead['sender_name'] or 'Buyer'}) requested a sample of {lead['product_name']}.",
+            message_kind="rep_alert",
+            idempotency_key=f"sample_alert_{lead_id}_{inbound_msg_id}",
+        )
+        return {"action": "sample_requested", "reply_sent": True}
+
     if bot_asked_address and not explicit_quote_words and unit_qty is None and not explicit_qty_match:
         send_whatsapp_message(
             conn,
@@ -254,9 +295,6 @@ def handle_buyer_message(
     elif req_price is None and llm_out and llm_out.get("requested_price"):
         req_price = float(llm_out["requested_price"])
 
-    is_sample = any(w in cleaned for w in ("sample", "swatch", "courier")) and not any(
-        w in cleaned for w in ("quote", "rate", "price", "quotation", "bhejo")
-    )
     wants_quote = (not is_sample) and (
         any(w in cleaned for w in ("quote", "rate", "price", "quotation", "bhejo"))
         or (cleaned in _AFFIRMATIVE and bot_offered_quote)
@@ -266,32 +304,6 @@ def handle_buyer_message(
     is_hot = any(w in cleaned for w in ("urgent", "confirm", "order", "call me", "dispatch", "advance")) or (
         llm_out and llm_out.get("intent") == "HOT"
     )
-
-    if is_sample:
-        reply = (
-            str(llm_out["reply"])
-            if (llm_out and llm_out.get("reply") and "quote" not in str(llm_out["reply"]).lower())
-            else f"Sure! We can arrange a sample of {lead['product_name']}. Please share your full delivery address and pin code so our team can dispatch it."
-        )
-        send_whatsapp_message(
-            conn,
-            settings,
-            lead_id=lead_id,
-            to_number=str(lead["sender_mobile"] or settings.buyer_test_wa_number),
-            body=reply,
-            message_kind="freeform",
-            idempotency_key=f"sdr_reply_{inbound_msg_id}",
-        )
-        send_whatsapp_message(
-            conn,
-            settings,
-            lead_id=lead_id,
-            to_number=settings.rep_wa_number or "910000000001",
-            body=f"[Sample Request] Lead #{lead_id} ({lead['sender_name'] or 'Buyer'}) requested a sample of {lead['product_name']}.",
-            message_kind="rep_alert",
-            idempotency_key=f"sample_alert_{lead_id}_{inbound_msg_id}",
-        )
-        return {"action": "sample_requested", "reply_sent": True}
 
     if is_hot and qty:
         trigger_human_handoff(conn, settings, lead_id=lead_id, reason="Buyer signaled urgent/order intent")
