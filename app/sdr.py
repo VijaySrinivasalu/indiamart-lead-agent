@@ -213,7 +213,14 @@ def handle_buyer_message(
 
     bot_asked_price = any(k in last_bot_msg for k in ("price", "rate", "target"))
     bot_offered_quote = any(k in last_bot_msg for k in ("quote", "quotation"))
-    bot_asked_address = any(k in last_bot_msg for k in ("address", "pin code", "pincode", "postal", "shipping"))
+    bot_asked_address = (
+        "noted your sample delivery address" not in last_bot_msg
+        and "request a sample" not in last_bot_msg
+        and any(
+            k in last_bot_msg
+            for k in ("address", "pin code", "pincode", "postal", "shipping")
+        )
+    )
 
     explicit_quote_words = any(w in cleaned for w in ("quote", "rate", "price", "quotation", "bhejo"))
     is_sample = any(w in cleaned for w in ("sample", "swatch", "courier")) and not explicit_quote_words
@@ -283,6 +290,10 @@ def handle_buyer_message(
         new_qty = float(explicit_qty_match.group(1))
     elif new_qty is None and llm_out and llm_out.get("extracted_qty") and not (bare_num_match and bot_asked_price):
         new_qty = float(llm_out["extracted_qty"])
+
+    if cleaned in _AFFIRMATIVE:
+        new_qty = None
+        req_price = None
 
     qty = new_qty if new_qty is not None else lead["parsed_qty"]
     if new_qty is not None and new_qty != lead["parsed_qty"]:
