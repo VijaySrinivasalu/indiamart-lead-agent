@@ -105,10 +105,39 @@ def ingest_normalized_lead(
     )
 
     existing = conn.execute(
-        "SELECT id, status FROM leads WHERE unique_query_id = ?",
+        "SELECT id, status, sender_mobile, sender_name FROM leads WHERE unique_query_id = ?",
         (lead.unique_query_id,),
     ).fetchone()
     if existing:
+        existing_mobile = str(existing["sender_mobile"] or "").strip()
+        if not existing_mobile and lead.sender_mobile:
+            conn.execute(
+                """
+                UPDATE leads
+                SET sender_mobile = ?,
+                    sender_name = CASE WHEN COALESCE(sender_name, '') = '' THEN ? ELSE sender_name END,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (lead.sender_mobile, lead.sender_name, now, existing["id"]),
+            )
+            conn.execute(
+                """
+                INSERT INTO audit_log (actor, action, entity_type, entity_id, after_json, created_at)
+                VALUES ('lead_radar', 'CONTACT_ENRICHED', 'lead', ?, ?, ?)
+                """,
+                (
+                    str(existing["id"]),
+                    json.dumps({"unique_query_id": lead.unique_query_id, "sender_mobile": lead.sender_mobile}),
+                    now,
+                ),
+            )
+            return {
+                "status": "enriched",
+                "lead_id": int(existing["id"]),
+                "unique_query_id": lead.unique_query_id,
+                "lead_status": str(existing["status"]),
+            }
         conn.execute(
             """
             INSERT INTO audit_log (actor, action, entity_type, entity_id, after_json, created_at)

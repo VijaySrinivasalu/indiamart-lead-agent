@@ -3,16 +3,28 @@
 <head>
   <meta charset="utf-8" />
   <style>
-    body { width: 260px; font-family: system-ui, sans-serif; padding: 12px; background: #0f172a; color: #e2e8f0; margin: 0; }
+    body { width: 280px; font-family: system-ui, sans-serif; padding: 12px; background: #0f172a; color: #e2e8f0; margin: 0; }
     h3 { margin: 0 0 6px; font-size: 14px; }
-    p { font-size: 12px; color: #94a3b8; margin: 4px 0 12px; }
-    a { display: block; text-align: center; background: #16a34a; color: #fff; text-decoration: none; padding: 8px; border-radius: 6px; font-size: 12px; font-weight: 600; }
+    p { font-size: 12px; color: #94a3b8; margin: 4px 0 10px; }
+    label { display: block; font-size: 11px; color: #cbd5e1; margin: 8px 0 4px; }
+    input { width: 100%; box-sizing: border-box; padding: 6px 8px; border-radius: 6px; border: 1px solid #334155; background: #1e293b; color: #f8fafc; font-size: 12px; }
+    .row { display: flex; gap: 6px; margin-top: 10px; }
+    button, a { flex: 1; text-align: center; background: #16a34a; color: #fff; border: 0; text-decoration: none; padding: 8px; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer; }
+    button.secondary { background: #2563eb; }
+    .err { color: #fbbf24; }
   </style>
 </head>
 <body>
   <h3>IndiaMART Lead Radar Copilot</h3>
-  <p id="status">Open IndiaMART BuyLeads or mock portal to sync leads.</p>
-  <a href="http://127.0.0.1:8095/dashboard" target="_blank">Open Command Center</a>
+  <p id="status">Open IndiaMART BuyLeads to sync leads.</p>
+  <label for="apiBase">Backend URL</label>
+  <input id="apiBase" type="text" placeholder="https://indiamart-lead-agent-4ul7zhk4lq-el.a.run.app" />
+  <label for="password">Dashboard Password</label>
+  <input id="password" type="password" placeholder="Required for Cloud Run / Render" />
+  <div class="row">
+    <button id="saveSync" class="secondary" type="button">Save &amp; Sync</button>
+    <a id="openDash" href="https://indiamart-lead-agent-4ul7zhk4lq-el.a.run.app/dashboard" target="_blank">Dashboard</a>
+  </div>
   <script src="popup.js"></script>
 </body>
 </html>
